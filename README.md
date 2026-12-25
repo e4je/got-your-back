@@ -61,3 +61,39 @@ Sign in as the authorized operator when prompted. This mode uses interactive
 Cloud OAuth for each invocation and is intended for short runs. It does not
 persist a refresh token for unattended jobs. Only count and backup are supported.
 The original --service-account file-based workflow remains available.
+
+## 桌面 GUI（第一版）
+
+本 fork 新增 PySide6 桌面界面 `gyb_gui.py`，命令行版保持不变。第一版仅提供
+**整箱邮件导出与数量统计**，不提供恢复。
+
+```powershell
+pip install -r requirements.txt -r requirements-gui.txt
+python gyb_gui.py
+```
+
+界面包含四个页面：
+
+- **邮件导出**：填邮箱和保存目录即可导出该邮箱**全部邮件**——含收件箱、
+  已发送、草稿、垃圾邮件、回收站及全部标签（不含聊天记录），无搜索条件、
+  无日期筛选。先统计数量，再开始导出，实时显示进度，可随时停止（已下载
+  邮件保留，再次导出从断点继续、已导出的不重复下载）。
+- **账号与授权**：三种模式——个人 Gmail（OAuth 客户端文件）、Workspace
+  服务账号（密钥文件 + 域名级委派）、Workspace 无密钥只读（每次由操作者
+  浏览器登录）。Google 禁止在软件内嵌网页中登录，授权统一在**系统默认
+  浏览器**中完成，完成后自动返回窗口。个人/操作者登录类权限不足或过期时，
+  界面会提示并可一键重新授权；域名级委派（DWD）与
+  `iam.serviceAccounts.signJwt` 权限必须由管理员在 Google 控制台授予，
+  界面会说明缺失项、给出要填的值和控制台入口按钮。
+- **设置**：HTTP / SOCKS5 代理（可测试连接；代理密码仅本次运行有效、不保存），
+  本地配置目录。界面设置保存在用户配置目录（Windows 为 `%APPDATA%\GYB`），
+  不保存任何密码、令牌或密钥内容；所选凭据文件会复制到该目录供核心程序读取。
+- **运行日志**：核心程序原始输出，可清空、导出。
+
+打包 Windows exe（需在 Windows 上执行，单文件同时包含界面与导出核心）：
+
+```powershell
+pip install -r requirements.txt -r requirements-gui.txt pyinstaller
+pyinstaller gyb_gui.spec
+# 产物：dist\GYB-Backup.exe
+```

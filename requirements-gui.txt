@@ -1,0 +1,3 @@
+# Desktop GUI dependencies (in addition to requirements.txt).
+# PySide6-Essentials is enough; the full PySide6 adds unused Qt modules.
+PySide6-Essentials>=6.5
