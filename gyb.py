@@ -286,7 +286,23 @@ where last restore left off.')
   parser.add_argument('--help',
     action='help',
     help='Display this message.')
-  return parser.parse_args(argv)
+  parser.add_argument('--keyless-project', action='store_true',
+    help='Create a Gmail-only service account without downloading a key.')
+  parser.add_argument('--impersonate-service-account', metavar='SERVICE_ACCOUNT_EMAIL',
+    help='Use interactive Cloud login and IAM signJwt for read-only count or backup.')
+  args = parser.parse_args(argv)
+  if args.keyless_project and args.action != 'create-project':
+    parser.error('--keyless-project requires --action create-project')
+  if args.impersonate_service_account is not None:
+    if args.action not in ('count', 'backup') or args.use_admin:
+      parser.error('Keyless access supports count and backup for --email only')
+    if not re.fullmatch(r'[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com',
+                        args.impersonate_service_account):
+      parser.error('Expected a service account email address')
+    args.service_account = True
+  if (args.keyless_project or args.impersonate_service_account) and args.debug:
+    parser.error('HTTP debug logging is disabled for keyless access')
+  return args
 
 # from:
 # https://developers.google.com/gmail/api/reference/quota
@@ -764,8 +780,18 @@ def buildGAPIObject(api, httpc=None):
 def buildGAPIServiceObject(api, soft_errors=False):
   global extra_args
   auth_as = options.use_admin if options.use_admin else options.email
-  scopes = getAPIScope(api)
-  credentials = getSvcAcctCredentials(scopes, auth_as)
+  if options.impersonate_service_account:
+    from google.auth import impersonated_credentials
+    if api != 'gmail':
+      sys.exit('Keyless access requires Gmail')
+    credentials = impersonated_credentials.Credentials(
+        source_credentials=getCloudCredentials(None),
+        target_principal=options.impersonate_service_account,
+        target_scopes=['https://www.googleapis.com/auth/gmail.readonly'],
+        subject=auth_as)
+  else:
+    scopes = getAPIScope(api)
+    credentials = getSvcAcctCredentials(scopes, auth_as)
   if options.debug:
     extra_args['prettyPrint'] = True
   if os.path.isfile(os.path.join(options.config_folder, 'extra-args.txt')):
@@ -966,6 +992,12 @@ def _localhost_to_ip():
            local_ip = '127.0.0.1'
     return local_ip
 
+class PrivateCallbackHandler(wsgiref.simple_server.WSGIRequestHandler):
+    def log_message(self, format, *args):
+        # OAuth redirects contain a single-use code in the query string.
+        pass
+
+
 def _wait_for_http_client(d):
     wsgi_app = google_auth_oauthlib.flow._RedirectWSGIApp(MESSAGE_LOCAL_SERVER_SUCCESS)
     wsgiref.simple_server.WSGIServer.allow_reuse_address = False
@@ -978,7 +1010,7 @@ def _wait_for_http_client(d):
               local_ip,
               port,
               wsgi_app,
-              handler_class=wsgiref.simple_server.WSGIRequestHandler
+              handler_class=PrivateCallbackHandler
               )
             break
         except OSError:
@@ -1104,11 +1136,15 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
     flow.run_dual(use_console_flow=True, **kwargs)
     return flow.credentials
 
-def getCRMService(login_hint):
+def getCloudCredentials(login_hint):
   scope = 'https://www.googleapis.com/auth/cloud-platform'
   client_id = '297408095146-fug707qsjv4ikron0hugpevbrjhkmsk7.apps.googleusercontent.com'
   client_secret = 'qM3dP8f_4qedwzWQE1VR4zzU'
-  credentials = _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
+  return _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
+
+
+def getCRMService(login_hint):
+  credentials = getCloudCredentials(login_hint)
   httpc = google_auth_httplib2.AuthorizedHttp(credentials)
   crm = build(
           'cloudresourcemanager',
@@ -1123,13 +1159,16 @@ def getCRMService(login_hint):
 GYB_PROJECT_APIS = 'https://raw.githubusercontent.com/jay0lee/got-your-back/master/project-apis.txt?'
 def enableProjectAPIs(project_name, checkEnabled, httpc):
   parent = f'projects/{project_name}'
-  anonhttpc = _createHttpObj()
-  headers = {'User-Agent': getGYBVersion(' | ')}
-  s, c = anonhttpc.request(GYB_PROJECT_APIS, 'GET', headers=headers)
-  if s.status < 200 or s.status > 299:
-    print('ERROR: tried to retrieve %s but got %s' % (GYB_PROJECT_APIS, s.status))
-    sys.exit(0)
-  apis = c.decode("utf-8").splitlines()
+  if options.keyless_project:
+    apis = ['iam.googleapis.com', 'iamcredentials.googleapis.com', 'gmail.googleapis.com']
+  else:
+    anonhttpc = _createHttpObj()
+    headers = {'User-Agent': getGYBVersion(' | ')}
+    s, c = anonhttpc.request(GYB_PROJECT_APIS, 'GET', headers=headers)
+    if s.status < 200 or s.status > 299:
+      print('ERROR: tried to retrieve %s but got %s' % (GYB_PROJECT_APIS, s.status))
+      sys.exit(0)
+    apis = c.decode("utf-8").splitlines()
   serveu = build(
           'serviceusage',
           'v1',
@@ -1341,6 +1380,8 @@ def doCreateProject():
       if 'error' in status:
         if status['error'].get('message', '') == 'No permission to create project in organization':
           print('Hmm... Looks like you have no rights to your Google Cloud Organization.')
+          if options.keyless_project:
+            sys.exit('Project creation permission required')
           print('Attempting to fix that...')
           getorg = callGAPI(crm.organizations(), 'search',
                             body={'filter': 'domain:%s' % login_domain})
@@ -1398,6 +1439,7 @@ and accept the Terms of Service (ToS). As soon as you've accepted the ToS popup,
       print(status['error'])
       sys.exit(2)
     break
+  print('Project ID:', project_id)
   enableProjectAPIs(project_id, False, httpc)
   iam = build(
           'iam',
@@ -1417,6 +1459,11 @@ and accept the Terms of Service (ToS). As soon as you've accepted the ToS popup,
   service_account = callGAPI(iam.projects().serviceAccounts(), 'create',
                              name='projects/%s' % project_id,
                              body=sa_body)
+  if options.keyless_project:
+    print('Service account:', service_account['email'])
+    print('Domain delegation client ID:', service_account['oauth2ClientId'])
+    print('Configure IAM signJwt and Gmail read-only domain-wide delegation.')
+    return
   key_body = {
               'privateKeyType': 'TYPE_GOOGLE_CREDENTIALS_FILE',
               'keyAlgorithm': 'KEY_ALG_RSA_2048'
