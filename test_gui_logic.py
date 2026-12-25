@@ -148,6 +148,101 @@ class ClassifyTests(unittest.TestCase):
         self.assertIn("open_settings", e.actions)
 
 
+class QuotaGuiTests(unittest.TestCase):
+    def test_quota_args_passed_to_core(self):
+        s = settings(quota_profile=logic.QUOTA_PROFILE_LEGACY,
+                     quota_target_percent=90)
+        args = logic.build_core_args(s, "backup", Path("/cfg"))
+        self.assertEqual(args[args.index("--quota-profile") + 1], "legacy")
+        self.assertEqual(
+            args[args.index("--quota-target-percent") + 1], "90")
+        self.assertIn("--fast-incremental", args)
+        self.assertNotIn("--quota-units-per-minute", args)
+
+    def test_custom_quota_args(self):
+        s = settings(quota_profile=logic.QUOTA_PROFILE_CUSTOM,
+                     quota_units_per_minute=12000)
+        args = logic.build_core_args(s, "count", Path("/cfg"))
+        self.assertEqual(
+            args[args.index("--quota-units-per-minute") + 1], "12000")
+
+    def test_status_line_parsing(self):
+        line = ('GYB-STATUS {"type": "quota", "state": "waiting", '
+                '"used_window": 4320, "limit": 6000, "target_limit": 4800, '
+                '"percent": 72.0, "remaining_units": 1680, '
+                '"remaining_messages": 28, "total_units": 9000, '
+                '"total_calls": 150, "wait_seconds": 12.5}')
+        p = logic.Progress()
+        self.assertTrue(logic.parse_progress_line(line, p))
+        self.assertEqual(p.quota.used_window, 4320)
+        self.assertEqual(p.quota.remaining_messages, 28)
+        self.assertTrue(p.quota.waiting)
+        self.assertIsNone(logic.parse_status_line("hello"))
+
+    def test_retry_line_keeps_usage(self):
+        p = logic.Progress()
+        logic.parse_progress_line(
+            'GYB-STATUS {"type": "quota", "state": "ok", '
+            '"used_window": 4320, "limit": 6000, "percent": 72.0, '
+            '"remaining_units": 1680, "remaining_messages": 28}', p)
+        logic.parse_progress_line(
+            'GYB-STATUS {"type": "retry", "state": "rate_limited", '
+            '"reason": "userRateLimitExceeded", "wait_seconds": 30}', p)
+        self.assertEqual(p.quota.state, "rate_limited")
+        self.assertEqual(p.quota.used_window, 4320)
+        self.assertEqual(p.quota.wait_seconds, 30)
+
+    def test_rate_and_eta(self):
+        samples = [(0.0, 0), (60.0, 80)]
+        self.assertEqual(logic.messages_per_minute(samples, now=60.0), 80)
+        quota = logic.QuotaStatus(target_limit=4800, cost_per_message=60)
+        # quota bound: 80/min -> 800 messages = 600s
+        self.assertEqual(logic.eta_seconds(800, 80.0, quota), 600.0)
+        self.assertEqual(logic.format_duration(600), "约 10 分钟")
+        self.assertEqual(logic.format_duration(3720), "约 1 小时 2 分")
+
+    def test_daily_limit_classification(self):
+        e = logic.classify_error("403 dailyLimitExceeded", 21,
+                                 logic.MODE_PERSONAL)
+        self.assertEqual(e.kind, "daily_limit")
+        self.assertNotIn("reauthorize", e.actions)
+        e = logic.classify_error("GYB backup incomplete", 20,
+                                 logic.MODE_PERSONAL)
+        self.assertEqual(e.kind, "incomplete")
+
+
+class ExportStateTests(unittest.TestCase):
+    def test_state_roundtrip_and_unfinished_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = logic.ExportState(
+                email="user@example.com", total=1000,
+                already_exported=400, downloaded=200,
+                status="interrupted")
+            logic.save_export_state(tmp, state)
+            loaded = logic.load_export_state(tmp)
+            self.assertEqual(loaded.exported, 600)
+            self.assertEqual(loaded.remaining, 400)
+            self.assertTrue(loaded.unfinished)
+            found = logic.detect_unfinished(tmp, "user@example.com")
+            self.assertIsNotNone(found)
+            self.assertIn("还差 400 封", found.reconcile_text())
+            # Different account in same folder is not offered as resume.
+            self.assertIsNone(logic.detect_unfinished(tmp, "other@x.com"))
+
+    def test_completed_state_not_unfinished(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logic.save_export_state(tmp, logic.ExportState(
+                email="user@example.com", total=100,
+                already_exported=60, downloaded=40, status="completed"))
+            self.assertIsNone(
+                logic.detect_unfinished(tmp, "user@example.com"))
+
+    def test_missing_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(logic.load_export_state(tmp))
+            self.assertIsNone(logic.detect_unfinished(tmp))
+
+
 class SettingsTests(unittest.TestCase):
     def test_roundtrip_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:

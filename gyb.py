@@ -41,6 +41,13 @@ system_labels = ['INBOX', 'SPAM', 'TRASH', 'UNREAD', 'STARRED', 'IMPORTANT',
                  'SENT', 'DRAFT', 'CATEGORY_PERSONAL', 'CATEGORY_SOCIAL',
                  'CATEGORY_PROMOTIONS', 'CATEGORY_UPDATES', 'CATEGORY_FORUMS']
 thread_msgid_map = {}
+# Per-message failures inside batch requests during backup/refresh.
+# Collected (not raised) so one bad message cannot abort the whole
+# export; main() retries them, and anything still failing is reported
+# as incomplete. Failed messages are not in the local DB, so a rerun
+# resumes them without re-downloading completed mail.
+batch_failures = []
+batch_succeeded = set()
 mbox_extensions = ['mbx', 'mbox', 'eml']
 
 import argparse
@@ -215,6 +222,27 @@ Account to authenticate.')
     choices=list(range(1,101)),
     default=0, # default of 0 means use per action default
     help='Optional: Sets the number of operations to perform at once.')
+  parser.add_argument('--quota-profile',
+    dest='quota_profile',
+    choices=['new', 'legacy', 'custom'],
+    default='new',
+    help='Optional: Gmail API quota profile. "new" (default, projects '
+         'created after 2026-05-01): 6000 quota units/user/minute, '
+         'messages.get raw/full=60. "legacy": 15000 units/user/minute, '
+         'messages.get=5. "custom": use --quota-units-per-minute with '
+         'new-profile method costs.')
+  parser.add_argument('--quota-units-per-minute',
+    dest='quota_units_per_minute',
+    type=int,
+    default=0,
+    help='Optional: With --quota-profile custom, per-user quota units '
+         'per minute.')
+  parser.add_argument('--quota-target-percent',
+    dest='quota_target_percent',
+    type=int,
+    default=80,
+    help='Optional: Proactively throttle to this percent of the quota '
+         'limit (1-100, default 80) instead of hitting rate-limit errors.')
   parser.add_argument('--noresume', 
     action='store_true',
     help='Optional: On restores, start from beginning. Default is to resume \
@@ -291,6 +319,11 @@ where last restore left off.')
   parser.add_argument('--impersonate-service-account', metavar='SERVICE_ACCOUNT_EMAIL',
     help='Use interactive Cloud login and IAM signJwt for read-only count or backup.')
   args = parser.parse_args(argv)
+  if not 1 <= args.quota_target_percent <= 100:
+    parser.error('--quota-target-percent must be between 1 and 100')
+  if args.quota_profile == 'custom' and args.quota_units_per_minute <= 0:
+    parser.error('--quota-profile custom requires '
+                 '--quota-units-per-minute greater than 0')
   if args.keyless_project and args.action != 'create-project':
     parser.error('--keyless-project requires --action create-project')
   if args.impersonate_service_account is not None:
@@ -304,122 +337,231 @@ where last restore left off.')
     parser.error('HTTP debug logging is disabled for keyless access')
   return args
 
-# from:
+# Gmail API quota profiles.
 # https://developers.google.com/gmail/api/reference/quota
-# https://developers.google.com/admin-sdk/groups-migration/v1/reference/archive/insert
-GOOGLEQUOTAS = {
+# Projects created after 2026-05-01 ("new"): 6,000 quota units per user
+# per minute (1,200,000 per project per minute); messages.list=5/page,
+# messages.get full/raw=60, metadata/minimal=20, attachments.get=20,
+# labels/profile=1.  Older projects ("legacy"): 15,000 units per user per
+# minute and messages.get=5.  Whole-mailbox export cost is dominated by
+# messages.get format=raw.
+_NEW_QUOTA_COSTS = {
   "groupsmigration.archive.insert": 1,
   "gmail.users.labels.create": 5,
   "gmail.users.labels.delete": 5,
   "gmail.users.labels.list": 1,
+  "gmail.users.messages.attachments.get": 20,
   "gmail.users.messages.batchDelete": 50,
-  "gmail.users.messages.get": 5,
+  "gmail.users.messages.get": 60,
+  "gmail.users.messages.get.metadata": 20,
   "gmail.users.messages.import": 25,
   "gmail.users.messages.insert": 25,
   "gmail.users.messages.list": 5,
+  "gmail.users.getProfile": 1,
 }
+_LEGACY_QUOTA_COSTS = dict(
+  _NEW_QUOTA_COSTS,
+  **{"gmail.users.messages.get": 5,
+     "gmail.users.messages.get.metadata": 5,
+     "gmail.users.messages.attachments.get": 5})
+QUOTA_PROFILES = {
+  "new": {"units_per_minute": 6000, "costs": _NEW_QUOTA_COSTS},
+  "legacy": {"units_per_minute": 15000, "costs": _LEGACY_QUOTA_COSTS},
+  # custom uses new-profile method costs with a user-supplied limit
+  "custom": {"units_per_minute": 6000, "costs": _NEW_QUOTA_COSTS},
+}
+# Backwards-compatible name: legacy costs were the historical table.
+GOOGLEQUOTAS = _LEGACY_QUOTA_COSTS
+
+# Structured status lines for the GUI (also readable on the CLI), e.g.
+# GYB-STATUS {"type": "quota", "used_window": 4320, "limit": 6000, ...}
+STATUS_PREFIX = "GYB-STATUS "
+
+
+def emit_status(payload):
+  try:
+    print(STATUS_PREFIX + json.dumps(payload, ensure_ascii=False),
+          flush=True)
+  except Exception:
+    pass
+
+
+def quota_cost(method_id, request=None, profile="new"):
+  """Quota units for one API method, or None if not quota-tracked."""
+  costs = QUOTA_PROFILES.get(profile, QUOTA_PROFILES["new"])["costs"]
+  if method_id == "gmail.users.messages.get" and request is not None:
+    uri = getattr(request, "uri", "") or ""
+    if "format=metadata" in uri or "format=minimal" in uri:
+      return costs["gmail.users.messages.get.metadata"]
+  return costs.get(method_id)
+
+
+class QuotaLimiter:
+  """Sliding-window (60s) proactive limiter with usage statistics.
+
+  acquire() blocks until the cost fits within target_percent of the
+  per-minute limit, so we slow down before Google returns 403/429.
+  clock/sleep/emit are injectable for tests.
+  """
+
+  def __init__(self, profile="new", units_per_minute=None,
+               target_percent=80, clock=None, sleep=None, emit=None):
+    if profile not in QUOTA_PROFILES:
+      profile = "new"
+    self.profile = profile
+    self.limit = int(units_per_minute or
+                     QUOTA_PROFILES[profile]["units_per_minute"])
+    self.target_percent = max(1, min(100, int(target_percent)))
+    self.target_limit = max(1, int(self.limit * self.target_percent / 100))
+    self.clock = clock or time.monotonic
+    self.sleep = sleep or time.sleep
+    self.emit = emit if emit is not None else emit_status
+    self._window = []          # [(timestamp, units), ...] last 60 seconds
+    self.total_units = 0
+    self.total_calls = 0
+    self.waiting_seconds = 0.0
+    self._last_emit = 0.0
+    self.lock = threading.Lock()
+
+  def _prune(self, now):
+    cutoff = now - 60.0
+    self._window = [(t, u) for t, u in self._window if t > cutoff]
+
+  def used_window(self, now=None):
+    now = self.clock() if now is None else now
+    self._prune(now)
+    return sum(u for _, u in self._window)
+
+  def snapshot(self, state="ok", wait_seconds=0.0):
+    used = self.used_window()
+    remaining = max(0, self.limit - used)
+    get_cost = quota_cost("gmail.users.messages.get", profile=self.profile) or 60
+    return {
+      "type": "quota", "state": state, "profile": self.profile,
+      "used_window": used, "limit": self.limit,
+      "target_limit": self.target_limit,
+      "target_percent": self.target_percent,
+      "percent": round(used * 100.0 / self.limit, 1) if self.limit else 0,
+      "remaining_units": remaining,
+      "remaining_messages": remaining // get_cost,
+      "cost_per_message": get_cost,
+      "total_units": self.total_units, "total_calls": self.total_calls,
+      "wait_seconds": round(float(wait_seconds), 1),
+    }
+
+  def _maybe_emit(self, state="ok", wait_seconds=0.0, force=False):
+    now = self.clock()
+    if force or now - self._last_emit >= 5.0:
+      self._last_emit = now
+      self.emit(self.snapshot(state, wait_seconds))
+
+  def acquire(self, cost, calls=1):
+    """Record cost, waiting proactively if it would exceed the target."""
+    if cost <= 0:
+      return 0.0
+    waited = 0.0
+    while True:
+      with self.lock:
+        now = self.clock()
+        used = self.used_window(now)
+        if used + cost <= self.target_limit or not self._window:
+          self._window.append((now, cost))
+          self.total_units += cost
+          self.total_calls += calls
+          self.waiting_seconds = 0.0
+          break
+        # Seconds until enough of the window expires to fit this cost.
+        excess = used + cost - self.target_limit
+        freed = 0
+        wait = 60.0
+        for ts, units in self._window:
+          freed += units
+          if freed >= excess:
+            wait = max(0.05, ts + 60.0 - now)
+            break
+      # Wait outside the lock, emitting a countdown about once a second.
+      self.waiting_seconds = wait
+      self._maybe_emit("waiting", wait, force=True)
+      step = min(1.0, wait)
+      self.sleep(step)
+      waited += step
+      if wait > step:
+        self._maybe_emit("waiting", wait - step)
+    self._maybe_emit("ok", 0.0, force=waited > 0)
+    return waited
+
+
+_quota_limiter = None
+
+
+def get_quota_limiter():
+  """Limiter configured from CLI options (created lazily, once)."""
+  global _quota_limiter
+  if _quota_limiter is None:
+    profile = getattr(options, "quota_profile", "new") \
+      if "options" in globals() else "new"
+    units = getattr(options, "quota_units_per_minute", 0) \
+      if "options" in globals() else 0
+    target = getattr(options, "quota_target_percent", 80) \
+      if "options" in globals() else 80
+    _quota_limiter = QuotaLimiter(
+      profile=profile,
+      units_per_minute=units if profile == "custom" and units else None,
+      target_percent=target)
+  return _quota_limiter
+
+
+def _request_cost(request, profile):
+  method_id = getattr(request, "methodId", None)
+  if not method_id:
+    return 0
+  cost = quota_cost(method_id, request, profile)
+  if cost is None:
+    # Unknown Gmail method: charge the raw-get cost rather than exiting,
+    # so new API methods degrade to slower instead of crashing.
+    if method_id.startswith("gmail."):
+      return quota_cost("gmail.users.messages.get", profile=profile) or 60
+    return 0
+  return cost
 
 
 def getQuota(method):
-  """
-  Blocks until it has obtained enough tokens for the given method.
-
-  Parameters:
-    method (googleapiclient.http.HttpRequest | googleapiclient.http.BatchHttpRequest):
-      a method API request that needs quota prior to sending.
-  """
+  """Charge quota for a request/batch, waiting proactively if needed."""
+  limiter = get_quota_limiter()
   if isinstance(method, BatchHttpRequest):
-    method_ids = [m.methodId for m in method._requests.values()]
+    requests = list(method._requests.values())
   else:
-    method_ids = [method.methodId]
-
-  for m in method_ids:
-    try:
-      bucket_name = m.split(".")[0]
-      bucket = buckets[bucket_name]
-    except KeyError:
-      # the base API group does not have quota support
-      continue
-    except IndexError:
-      systemErrorExit(1, "empty method ID")
-
-    bucket.get(m)
+    requests = [method]
+  total_cost = 0
+  tracked_calls = 0
+  for request in requests:
+    cost = _request_cost(request, limiter.profile)
+    if cost:
+      total_cost += cost
+      tracked_calls += 1
+  if total_cost:
+    limiter.acquire(total_cost, calls=tracked_calls)
+  return total_cost
 
 
-class QuotaBucket:
-  """
-  basic token bucket for Google's rate limiting.
-
-  https://developers.google.com/gmail/api/reference/quota
-  https://developers.google.com/admin-sdk/groups-migration/v1/reference/archive/insert
-  """
-
+# Kept for backwards compatibility with the old token-bucket API.
+class QuotaBucket(QuotaLimiter):
   def __init__(self, size, interval, refill_size):
-    """
-    Parameters:
-     size (int): how many total tokens the bucket can hold. It will start with this many.
-     interval (float): How many seconds between refilling the bucket.
-     refill_size (int): How many tokens to add during each refill.
-    """
-    self.size = size
-    self.interval = interval
-    self.refill_size = refill_size
-
-    self.tokens = size
-    self.lock = threading.Lock()
-    self.fill_event = threading.Event()
-
-    self.set_timer()
-
-  def set_timer(self):
-    t = threading.Timer(self.interval, self.fill)
-    t.daemon = True
-    t.start()
-
-  def fill(self):
-    self.set_timer()
-
-    with self.lock:
-      self.tokens = min(self.size, self.tokens + self.refill_size)
-      self.fill_event.set()
-      self.fill_event = threading.Event()
+    units = int(refill_size * 60 / interval) if interval else size
+    super().__init__(profile="legacy", units_per_minute=units,
+                     target_percent=100)
 
   def get(self, method):
-    """
-    Blocks until it has obtained enough tokens for the given method.
-
-    Parameters:
-      method (str): name of the API method to be called
-    """
-    try:
-      needed = GOOGLEQUOTAS[method]
-    except KeyError:
+    cost = quota_cost(method, profile="legacy")
+    if cost is None:
       systemErrorExit(1, "missing quota data for method: " + method)
-
-    while True:
-      my_event = None
-
-      with self.lock:
-        self.tokens -= needed
-        if self.tokens >= 0:
-          return
-
-        needed = abs(self.tokens)
-        self.tokens = 0
-        my_event = self.fill_event
-
-      # wait for the next fill to happen
-      my_event.wait()
+    self.acquire(cost)
 
 
-# Bucket names are the first segment of the method ID. Start here if you need
-# to add rate limiting for an API group. Then add methods to the GOOGLEQUOTAS
-# dictionary above.
 buckets = {
-    "gmail": QuotaBucket(250, 0.5, 125),
-    "groupsmigration": QuotaBucket(10, 1, 10),
+    "gmail": None,  # replaced by get_quota_limiter()
+    "groupsmigration": None,
 }
-
 
 def getProgPath():
   if os.environ.get('STATICX_PROG_PATH', False):
@@ -828,28 +970,68 @@ def buildGAPIServiceObject(api, soft_errors=False):
       e = e.args[0]
     systemErrorExit(5, e)
 
-def _backoff(n, retries, reason):
-    wait_on_fail = (2 ** n) if (2 ** n) < 60 else 60
-    randomness = float(random.randint(1,1000)) / 1000
-    wait_on_fail += randomness
-    if n > 3:
-        sys.stderr.write('\nTemp error %s. Backing off %s seconds...'
-          % (reason, int(wait_on_fail)))
-    time.sleep(wait_on_fail)
-    if n > 3:
-      sys.stderr.write('attempt %s/%s\n' % (n+1, retries))
+RETRYABLE_REASONS = {
+    'rateLimitExceeded', 'userRateLimitExceeded', 'backendError',
+    'quotaExceeded', 'RESOURCE_EXHAUSTED', 'internalError',
+}
+DAILY_LIMIT_REASONS = {'dailyLimitExceeded', 'daily_limit_exceeded'}
+# Total time one API call may spend backing off before giving up; the
+# export state is preserved either way and a rerun resumes incrementally.
+MAX_RETRY_WAIT_SECONDS = 900
+
+
+def retry_decision(http_status, reason, retry_reasons=()):
+  """Classify an HttpError: 'retry', 'daily_limit' or 'fatal'."""
+  reason = str(reason)
+  if reason in DAILY_LIMIT_REASONS or 'dailyLimitExceeded' in reason:
+    return 'daily_limit'
+  if http_status == 429 or http_status >= 500:
+    return 'retry'
+  if reason in RETRYABLE_REASONS or reason in retry_reasons:
+    return 'retry'
+  # Google sometimes reports per-minute quota as 403 + quota wording.
+  if http_status == 403 and 'quota' in reason.lower():
+    return 'retry'
+  return 'fatal'
+
+
+def backoff_seconds(n, rand=None):
+  """Exponential backoff with jitter, capped at 60s per wait."""
+  rand = rand or (lambda: random.randint(1, 1000) / 1000.0)
+  return min(60.0, float(2 ** n)) + rand()
+
+
+def _backoff(n, retries, reason, sleep=None, emit=None):
+  """Wait with countdown status lines; returns seconds waited."""
+  sleep = sleep or time.sleep
+  emit = emit if emit is not None else emit_status
+  wait = backoff_seconds(n)
+  sys.stderr.write(
+      '\nTemp error %s. Backing off %s seconds (attempt %s/%s)...\n'
+      % (reason, int(wait), n + 1, retries))
+  remaining = wait
+  while remaining > 0:
+    emit({"type": "retry", "state": "rate_limited",
+          "reason": str(reason), "attempt": n + 1, "retries": retries,
+          "wait_seconds": round(remaining, 1)})
+    step = min(5.0, remaining)
+    sleep(step)
+    remaining -= step
+  return wait
+
 
 def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reasons=[], **kwargs):
   retries = 10
   parameters = kwargs.copy()
   parameters.update(extra_args)
+  total_waited = 0.0
   for n in range(1, retries+1):
     try:
       if function:
         method = getattr(service, function)(**parameters)
       else:
         method = service
-       
+
       getQuota(method)
 
       return method.execute()
@@ -858,38 +1040,60 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
       if soft_errors:
         sys.stderr.write(' - Giving up.\n')
         return
-      else:
-        sys.exit(int(http_status))
+      sys.exit(1)
     except (OSError,
             socket.timeout,
             socket.gaierror,
-            ssl.SSLEOFError,
-            httplib2.error.ServerNotFoundError) as e:
-        _backoff(n, retries, e)
-        continue
+            ssl.SSLError,
+            httplib2.error.ServerNotFoundError,
+            httplib2.error.HttpLib2Error) as e:
+      if n == retries or total_waited >= MAX_RETRY_WAIT_SECONDS:
+        sys.stderr.write('\nNetwork error after %s attempts: %s\n' % (n, e))
+        if soft_errors:
+          return
+        sys.exit(4)
+      total_waited += _backoff(n, retries, e)
+      continue
     except googleapiclient.errors.HttpError as e:
       try:
         error = json.loads(e.content.decode('utf-8'))
         reason = error['error']['errors'][0]['reason']
         http_status = error['error']['code']
         message = error['error']['errors'][0]['message']
-      except (KeyError, json.decoder.JSONDecodeError):
-        http_status = int(e.resp['status'])
+      except (KeyError, IndexError, TypeError, AttributeError,
+              json.decoder.JSONDecodeError, UnicodeDecodeError):
+        try:
+          http_status = int(e.resp['status'])
+        except Exception:
+          http_status = 0
         reason = http_status
         message = e.content
       if reason in throw_reasons:
         raise
-      if n != retries and (http_status >= 500 or
-       reason in ['rateLimitExceeded', 'userRateLimitExceeded', 'backendError'] or
-       reason in retry_reasons):
-          _backoff(n, retries, reason)
-          continue
+      decision = retry_decision(http_status, reason, retry_reasons)
+      if decision == 'daily_limit':
+        # Not recoverable by waiting minutes: stop clearly. Already
+        # exported mail is in the local DB; rerun after the daily quota
+        # resets and the incremental backup resumes where it stopped.
+        emit_status({"type": "quota", "state": "daily_limit",
+                     "reason": str(reason), "wait_seconds": 0})
+        sys.stderr.write(
+            '\n%s: %s - %s\nDaily Gmail API quota exhausted. '
+            'Already-exported mail is saved locally; rerun after the '
+            'quota resets to resume without re-downloading.\n'
+            % (http_status, message, reason))
+        # Daily quota is fatal even for soft-error (batch) callers:
+        # continuing would silently skip every remaining batch.
+        sys.exit(21)
+      if decision == 'retry' and n != retries and \
+          total_waited < MAX_RETRY_WAIT_SECONDS:
+        total_waited += _backoff(n, retries, reason)
+        continue
       sys.stderr.write('\n%s: %s - %s\n' % (http_status, message, reason))
       if soft_errors:
         sys.stderr.write(' - Giving up.\n')
         return
-      else:
-        sys.exit(int(http_status))
+      sys.exit(int(http_status) if http_status else 1)
     except google.auth.exceptions.RefreshError as e:
       sys.stderr.write('Error: Authentication Token Error - %s' % e)
       sys.exit(403)
@@ -1802,8 +2006,12 @@ def labelsToLabelIds(labels):
 
 def refresh_message(request_id, response, exception):
   if exception is not None:
-    raise exception
+    batch_failures.append({'kind': 'refresh',
+                           'id': request_id, 'error': str(exception)})
+    print('refresh failed for %s: %s' % (request_id, exception))
+    return
   else:
+    batch_succeeded.add(request_id)
     if 'labelIds' in response:
       labels = labelIdsToLabels(response['labelIds'])
       sqlcur.execute('DELETE FROM current_labels')
@@ -1901,8 +2109,11 @@ def backup_chat(request_id, response, exception):
 
 def backup_message(request_id, response, exception):
   if exception is not None:
-    print(exception)
+    batch_failures.append({'kind': 'backup',
+                           'id': request_id, 'error': str(exception)})
+    print('backup failed for %s: %s' % (request_id, exception))
   else:
+    batch_succeeded.add(request_id)
     labelIds = response.get('labelIds', [])
     if 'CHATS' in labelIds or 'CHAT' in labelIds: # skip CHATS
       return
@@ -1943,6 +2154,25 @@ def backup_message(request_id, response, exception):
       sqlcur.execute("""
            INSERT INTO labels (message_num, label) VALUES (?, ?)""",
                               (message_num, label))
+
+def collect_batch_failures(gbatch, kind):
+  """Record batch members whose callback never succeeded.
+
+  If a whole batch execute() fails (soft error), no callbacks fire;
+  without this the run would silently skip those messages and still
+  report success. Missing members become failures for the retry rounds
+  (and, failing that, for the next incremental run).
+  """
+  known_failed = {f['id'] for f in batch_failures}
+  for request_id in list(gbatch._order):
+    if request_id not in batch_succeeded and \
+        request_id not in known_failed:
+      batch_failures.append({
+          'kind': kind.get(request_id, 'backup')
+                  if isinstance(kind, dict) else kind,
+          'id': request_id, 'error': 'batch request failed'})
+  batch_succeeded.clear()
+
 
 def _createHttpObj(cache=None, timeout=600):
   http_args = {'cache': cache, 'timeout': timeout}
@@ -2284,6 +2514,7 @@ def main(argv):
         request_size += message_sizes[a_message]
       if len(gbatch._order) == options.batch_size or (options.memory_limit and request_size >= memory_limit):
         callGAPI(gbatch, None, soft_errors=True)
+        collect_batch_failures(gbatch, 'backup')
         gbatch = gmail.new_batch_http_request()
         sqlconn.commit()
         if options.memory_limit:
@@ -2293,10 +2524,11 @@ def main(argv):
       gbatch.add(gmail.users().messages().get(userId='me',
         id=a_message, format='raw',
         fields='id,labelIds,internalDate,raw'),
-        callback=backup_message)
+        callback=backup_message, request_id=a_message)
       backed_up_messages += 1
     if len(gbatch._order) > 0:
       callGAPI(gbatch, None, soft_errors=True)
+      collect_batch_failures(gbatch, 'backup')
       sqlconn.commit()
       rewrite_line("backed up %s of %s messages" %
         (backed_up_messages, backup_count))
@@ -2315,20 +2547,69 @@ def main(argv):
       gbatch.add(gmail.users().messages().get(userId='me',
         id=a_message, format='minimal',
         fields='id,labelIds'),
-        callback=refresh_message)
+        callback=refresh_message, request_id=a_message)
       refreshed_messages += 1
       if len(gbatch._order) == options.batch_size:
         callGAPI(gbatch, None, soft_errors=True)
+        collect_batch_failures(gbatch, 'refresh')
         gbatch = gmail.new_batch_http_request()
         sqlconn.commit()
         rewrite_line("refreshed %s of %s messages" %
           (refreshed_messages, refresh_count))
     if len(gbatch._order) > 0:
       callGAPI(gbatch, None, soft_errors=True)
+      collect_batch_failures(gbatch, 'refresh')
       sqlconn.commit()
       rewrite_line("refreshed %s of %s messages" %
         (refreshed_messages, refresh_count))
     print("\n")
+
+    # Retry per-message batch failures (e.g. individual 403/429 inside a
+    # batch) instead of silently dropping them. Completed messages are
+    # already committed to the local DB and are never re-downloaded.
+    for retry_round in range(1, 3):
+      if not batch_failures:
+        break
+      failures = list(batch_failures)
+      failure_kinds = {f['id']: f['kind'] for f in failures}
+      del batch_failures[:]
+      print("Retrying %s failed messages (round %s/2)..." %
+            (len(failures), retry_round))
+      _backoff(retry_round + 2, 2, 'batch failures')
+      gbatch = gmail.new_batch_http_request()
+      for failure in failures:
+        if failure['kind'] == 'backup':
+          gbatch.add(gmail.users().messages().get(userId='me',
+            id=failure['id'], format='raw',
+            fields='id,labelIds,internalDate,raw'),
+            callback=backup_message, request_id=failure['id'])
+        else:
+          gbatch.add(gmail.users().messages().get(userId='me',
+            id=failure['id'], format='minimal',
+            fields='id,labelIds'),
+            callback=refresh_message, request_id=failure['id'])
+        if len(gbatch._order) == options.batch_size:
+          callGAPI(gbatch, None, soft_errors=True)
+          collect_batch_failures(gbatch, failure_kinds)
+          gbatch = gmail.new_batch_http_request()
+          sqlconn.commit()
+      if len(gbatch._order) > 0:
+        callGAPI(gbatch, None, soft_errors=True)
+        collect_batch_failures(gbatch, failure_kinds)
+        sqlconn.commit()
+    limiter = get_quota_limiter()
+    emit_status(dict(limiter.snapshot(
+        'incomplete' if batch_failures else 'complete'),
+        type='quota'))
+    if batch_failures:
+      failed_ids = sorted({f['id'] for f in batch_failures
+                           if f['kind'] == 'backup'})
+      print("GYB backup incomplete: %s messages still failed. "
+            "Rerun to resume; completed mail will not re-download."
+            % len(failed_ids))
+      emit_status({"type": "incomplete", "failed": len(failed_ids),
+                   "total": len(messages_to_process)})
+      sys.exit(20)
 
   # BACKUP-CHAT
   elif options.action == 'backup-chat':

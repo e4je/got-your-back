@@ -13,8 +13,9 @@ import os
 import re
 import socket
 import sys
+import time
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -56,6 +57,23 @@ IAM_SERVICE_ACCOUNTS_URL = "https://console.cloud.google.com/iam-admin/serviceac
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SA_EMAIL_RE = re.compile(r"^[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com$")
 
+# Gmail API quota profiles (per user per minute). "new" = projects created
+# after 2026-05-01: 6,000 units, messages.get raw=60. "legacy" = older
+# projects: 15,000 units, messages.get=5. Custom uses new-profile costs.
+QUOTA_PROFILE_NEW = "new"
+QUOTA_PROFILE_LEGACY = "legacy"
+QUOTA_PROFILE_CUSTOM = "custom"
+QUOTA_PROFILES = (QUOTA_PROFILE_NEW, QUOTA_PROFILE_LEGACY, QUOTA_PROFILE_CUSTOM)
+QUOTA_PROFILE_LABELS = {
+    QUOTA_PROFILE_NEW: "新项目（6,000 单位/分钟，raw 邮件 60/封）",
+    QUOTA_PROFILE_LEGACY: "老项目（15,000 单位/分钟，邮件 5/封）",
+    QUOTA_PROFILE_CUSTOM: "自定义上限（按新项目成本计）",
+}
+QUOTA_LIMITS = {QUOTA_PROFILE_NEW: 6000, QUOTA_PROFILE_LEGACY: 15000}
+QUOTA_COST_PER_MESSAGE = {QUOTA_PROFILE_NEW: 60, QUOTA_PROFILE_LEGACY: 5,
+                          QUOTA_PROFILE_CUSTOM: 60}
+EXPORT_STATE_FILENAME = ".gyb-export-state.json"
+
 
 def app_config_dir() -> Path:
     """Per-user config folder for GUI settings and staged core credentials."""
@@ -85,6 +103,9 @@ class GuiSettings:
     proxy_username: str = ""
     # NOTE: proxy password is intentionally not a field; it is kept in
     # memory only for the current run.
+    quota_profile: str = QUOTA_PROFILE_NEW
+    quota_units_per_minute: int = 6000   # only used by custom profile
+    quota_target_percent: int = 80       # proactive throttle target
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -98,6 +119,18 @@ class GuiSettings:
             settings.mode = MODE_PERSONAL
         if settings.proxy_type not in ("none", "http", "socks5"):
             settings.proxy_type = "none"
+        if settings.quota_profile not in QUOTA_PROFILES:
+            settings.quota_profile = QUOTA_PROFILE_NEW
+        try:
+            settings.quota_units_per_minute = max(
+                60, int(settings.quota_units_per_minute))
+        except (TypeError, ValueError):
+            settings.quota_units_per_minute = 6000
+        try:
+            settings.quota_target_percent = max(
+                10, min(100, int(settings.quota_target_percent)))
+        except (TypeError, ValueError):
+            settings.quota_target_percent = 80
         return settings
 
 
@@ -176,6 +209,17 @@ def build_core_args(
             args.append("--spam-trash")
     if action == "backup":
         args += ["--local-folder", settings.local_folder.strip()]
+        # Skip label refresh for already-exported mail: under the new
+        # quota profile each refresh costs 20 units/message, which would
+        # burn the budget on resume runs. Labels are captured when a
+        # message is first downloaded.
+        args.append("--fast-incremental")
+    # Proactive quota throttling + statistics in the core.
+    args += ["--quota-profile", settings.quota_profile,
+             "--quota-target-percent", str(settings.quota_target_percent)]
+    if settings.quota_profile == QUOTA_PROFILE_CUSTOM:
+        args += ["--quota-units-per-minute",
+                 str(settings.quota_units_per_minute)]
     if settings.mode == MODE_SERVICE_ACCOUNT:
         args.append("--service-account")
     elif settings.mode == MODE_KEYLESS:
@@ -253,6 +297,49 @@ def test_proxy(settings: GuiSettings, timeout: float = 8.0) -> tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 @dataclass
+class QuotaStatus:
+    """Live Gmail API quota statistics reported by the core."""
+    state: str = ""              # ok | waiting | rate_limited | daily_limit
+    profile: str = QUOTA_PROFILE_NEW
+    used_window: int = 0         # units used in the last 60 seconds
+    limit: int = 6000
+    target_limit: int = 4800
+    target_percent: int = 80
+    percent: float = 0.0
+    remaining_units: int = 6000
+    remaining_messages: int = 100
+    cost_per_message: int = 60
+    total_units: int = 0         # cumulative this run
+    total_calls: int = 0
+    wait_seconds: float = 0.0
+    reason: str = ""
+
+    @property
+    def waiting(self) -> bool:
+        return self.state in ("waiting", "rate_limited") and self.wait_seconds > 0
+
+
+def parse_status_line(line: str) -> QuotaStatus | None:
+    """Parse a core ``GYB-STATUS {...}`` line; None if not a status line."""
+    text = (line or "").strip()
+    if not text.startswith("GYB-STATUS "):
+        return None
+    try:
+        data = json.loads(text[len("GYB-STATUS "):])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("type") not in ("quota", "retry"):
+        return None
+    status = QuotaStatus()
+    for key in QuotaStatus.__dataclass_fields__:  # type: ignore[attr-defined]
+        if key in data:
+            setattr(status, key, data[key])
+    if data.get("type") == "retry":
+        status.state = "rate_limited"
+    return status
+
+
+@dataclass
 class Progress:
     phase: str = ""          # listing | examine | backup | refresh | done
     total: int = 0           # message IDs found
@@ -262,6 +349,17 @@ class Progress:
     to_refresh: int = 0
     refreshed: int = 0
     count_result: int | None = None
+    quota: QuotaStatus = field(default_factory=QuotaStatus)
+    failed: int = 0
+
+    @property
+    def exported(self) -> int:
+        """Messages safely on disk: previously exported + this run."""
+        return self.already + self.backed_up
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.total - self.exported) if self.total else 0
 
     @property
     def percent(self) -> int:
@@ -293,6 +391,32 @@ _PATTERNS = [
 def parse_progress_line(line: str, progress: Progress) -> bool:
     """Update ``progress`` from one core output line; True if it matched."""
     text = line.strip()
+    quota = parse_status_line(text)
+    if quota is not None:
+        # Retry lines carry no usage numbers; keep last known usage.
+        if quota.limit and quota.used_window == 0 and \
+                quota.state == "rate_limited" and progress.quota.used_window:
+            quota.used_window = progress.quota.used_window
+            quota.percent = progress.quota.percent
+            quota.remaining_units = progress.quota.remaining_units
+            quota.remaining_messages = progress.quota.remaining_messages
+            quota.total_units = progress.quota.total_units
+            quota.total_calls = progress.quota.total_calls
+            quota.limit = progress.quota.limit
+            quota.target_limit = progress.quota.target_limit
+        progress.quota = quota
+        return True
+    if text.startswith("GYB-STATUS "):
+        try:
+            data = json.loads(text[len("GYB-STATUS "):])
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and data.get("type") == "incomplete":
+            progress.failed = int(data.get("failed", 0))
+            if data.get("total"):
+                progress.total = int(data["total"])
+            return True
+        return False
     for kind, pattern in _PATTERNS:
         match = pattern.search(text)
         if not match:
@@ -320,6 +444,159 @@ def parse_progress_line(line: str, progress: Progress) -> bool:
             progress.phase = "done"
         return True
     return False
+
+
+def messages_per_minute(samples: list[tuple[float, int]],
+                        now: float | None = None) -> float:
+    """Download rate from (timestamp, cumulative_downloaded) samples."""
+    if len(samples) < 2:
+        return 0.0
+    now = time.time() if now is None else now
+    recent = [(t, c) for t, c in samples if now - t <= 120]
+    if len(recent) < 2:
+        recent = samples[-2:]
+    (t0, c0), (t1, c1) = recent[0], recent[-1]
+    if t1 <= t0 or c1 <= c0:
+        return 0.0
+    return (c1 - c0) * 60.0 / (t1 - t0)
+
+
+def eta_seconds(remaining_messages: int, rate_per_minute: float,
+                quota: QuotaStatus) -> float | None:
+    """Estimated seconds left, bounded below by the quota refill rate."""
+    if remaining_messages <= 0:
+        return 0.0
+    estimates = []
+    if rate_per_minute > 0:
+        estimates.append(remaining_messages * 60.0 / rate_per_minute)
+    # Quota bound: at target utilization we can fetch at most
+    # target_limit / cost_per_message messages per minute.
+    if quota.cost_per_message > 0 and quota.target_limit > 0:
+        quota_rate = quota.target_limit / quota.cost_per_message
+        estimates.append(remaining_messages * 60.0 / quota_rate)
+    return max(estimates) if estimates else None
+
+
+def format_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"约 {seconds} 秒"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"约 {minutes} 分 {sec} 秒" if sec else f"约 {minutes} 分钟"
+    hours, minutes = divmod(minutes, 60)
+    return f"约 {hours} 小时 {minutes} 分" if minutes else f"约 {hours} 小时"
+
+
+# --------------------------------------------------------------------------
+# Export task state (resume support)
+# --------------------------------------------------------------------------
+
+EXPORT_STATES = ("running", "interrupted", "rate_limited",
+                 "completed", "failed")
+
+
+@dataclass
+class ExportState:
+    """Task state kept in the save folder so an interrupted export can
+    be detected and resumed. The core's msg-db.sqlite is the source of
+    truth for which messages are done; this file only records progress
+    for display and reconciliation."""
+    email: str = ""
+    total: int = 0
+    already_exported: int = 0    # skipped because already on disk
+    downloaded: int = 0          # downloaded in the latest run
+    exported: int = 0            # already_exported + downloaded
+    failed: int = 0
+    status: str = "running"
+    started_at: str = ""
+    updated_at: str = ""
+    last_error: str = ""
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.total - self.exported) if self.total else 0
+
+    @property
+    def unfinished(self) -> bool:
+        if self.status == "completed":
+            return self.remaining > 0
+        return self.status in ("running", "interrupted",
+                               "rate_limited", "failed")
+
+    def reconcile_text(self) -> str:
+        if not self.total:
+            return f"已导出 {self.exported} 封（总数待统计）"
+        text = (f"共 {self.total} 封，已导出 {self.exported} 封"
+                f"（跳过已导出 {self.already_exported} 封，"
+                f"本次下载 {self.downloaded} 封）")
+        if self.remaining:
+            text += f"，还差 {self.remaining} 封"
+        else:
+            text += "，已全部导出"
+        if self.failed:
+            text += f"，其中 {self.failed} 封失败待重试"
+        return text
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExportState":
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        clean = {k: v for k, v in (data or {}).items() if k in known}
+        state = cls(**clean)
+        if state.status not in EXPORT_STATES:
+            state.status = "interrupted"
+        return state
+
+
+def export_state_path(folder: str | Path) -> Path:
+    return Path(folder) / EXPORT_STATE_FILENAME
+
+
+def load_export_state(folder: str | Path) -> ExportState | None:
+    if not folder:
+        return None
+    try:
+        data = json.loads(
+            export_state_path(folder).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return ExportState.from_dict(data)
+
+
+def save_export_state(folder: str | Path, state: ExportState) -> Path | None:
+    if not folder:
+        return None
+    state.updated_at = datetime.now().isoformat(timespec="seconds")
+    if not state.started_at:
+        state.started_at = state.updated_at
+    state.exported = state.already_exported + state.downloaded
+    path = export_state_path(folder)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state.to_dict(), ensure_ascii=False,
+                                  indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        return None
+    return path
+
+
+def detect_unfinished(folder: str | Path,
+                      email: str = "") -> ExportState | None:
+    """Return the saved state if it describes an unfinished export."""
+    state = load_export_state(folder)
+    if state is None or not state.unfinished:
+        return None
+    if email and state.email and \
+            state.email.lower() != email.strip().lower():
+        return None
+    return state
 
 
 # --------------------------------------------------------------------------
@@ -452,6 +729,23 @@ def classify_error(
             "浏览器中授权的 Google 账号与填写的邮箱不一致。"
             "请重新授权，并在 Google 登录页选择填写的那个账号。",
             ["reauthorize"],
+        )
+    if has("dailylimitexceeded", "daily gmail api quota", "daily limit") \
+            or exit_code == 21:
+        return ClassifiedError(
+            "daily_limit", "今日 Google 配额已用完",
+            "Gmail 接口的每日配额已耗尽，等待几分钟无法恢复。"
+            "已导出的邮件都保存在本地，进度已记录；配额重置后"
+            "（通常次日）点「继续导出」即可从断点续跑，"
+            "已导出的不会重复下载。",
+            [],
+        )
+    if exit_code == 20 or has("backup incomplete"):
+        return ClassifiedError(
+            "incomplete", "导出未完全完成",
+            "有部分邮件多次重试后仍失败，已导出的都保存在本地。"
+            "点「继续导出」只会补导未完成的邮件。",
+            [],
         )
     if has("ratelimitexceeded", "userratelimitexceeded", "quota exceeded",
            "resource_exhausted"):

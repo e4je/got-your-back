@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,6 +37,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QSlider,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -91,6 +93,12 @@ QPushButton#danger:hover { background: #fbe4e4; }
 QProgressBar { background: #e8eef5; border: none; border-radius: 6px;
     height: 14px; text-align: center; color: #33506e; font-size: 11px; }
 QProgressBar::chunk { background: #2f7fc4; border-radius: 6px; }
+QProgressBar#quotaBar::chunk { background: #2e9e4f; }
+QProgressBar#quotaBar[state="warn"]::chunk { background: #e0a100; }
+QProgressBar#quotaBar[state="bad"]::chunk { background: #c0392b; }
+QFrame#resumeBox { background: #fdf6e3; border: 1px solid #ecd9a0;
+    border-radius: 8px; }
+QLabel#quotaValue { font-size: 15px; font-weight: 700; color: #12263a; }
 QLabel.statValue { font-size: 22px; font-weight: 700; color: #12263a; }
 QLabel.statLabel { font-size: 12px; color: #66788c; }
 QPlainTextEdit#log { background: #10222f; color: #d5e4f0; border: none;
@@ -143,10 +151,15 @@ class MainWindow(QMainWindow):
         self.full_output = ""
         self.progress = logic.Progress()
         self.authorized = False
+        self.export_state: logic.ExportState | None = None
+        self.rate_samples: list[tuple[float, int]] = []
+        self.wait_deadline = 0.0
+        self.stopping = False
+        self._state_saved_at = 0.0
 
         self.setWindowTitle(f"{logic.APP_NAME} — {logic.APP_SUBTITLE}")
-        self.resize(1180, 780)
-        self.setMinimumSize(1020, 660)
+        self.resize(1180, 900)
+        self.setMinimumSize(1020, 720)
 
         root = QWidget()
         root.setObjectName("root")
@@ -171,6 +184,12 @@ class MainWindow(QMainWindow):
 
         self._apply_settings_to_ui()
         self._refresh_auth_status()
+        self._check_resume()
+        self._update_quota_ui()
+        self.tick_timer = QTimer(self)
+        self.tick_timer.setInterval(1000)
+        self.tick_timer.timeout.connect(self._on_tick)
+        self.tick_timer.start()
         self.proxy_test_done.connect(self._on_proxy_test_done)
         self._log(f"配置目录：{self.config_dir}")
 
@@ -233,6 +252,21 @@ class MainWindow(QMainWindow):
 
     def _build_backup_page(self) -> QWidget:
         page, layout = self._page()
+        # Unfinished-export banner (hidden unless a saved state is found)
+        self.resume_box = QFrame()
+        self.resume_box.setObjectName("resumeBox")
+        resume_layout = QHBoxLayout(self.resume_box)
+        resume_layout.setContentsMargins(16, 12, 16, 12)
+        self.resume_label = QLabel("")
+        self.resume_label.setWordWrap(True)
+        resume_layout.addWidget(self.resume_label, 1)
+        self.resume_button = QPushButton("继续导出")
+        self.resume_button.setObjectName("primary")
+        self.resume_button.clicked.connect(lambda: self._start("backup"))
+        resume_layout.addWidget(self.resume_button)
+        self.resume_box.setVisible(False)
+        layout.addWidget(self.resume_box)
+
         task_card, task = card("导出任务")
 
         self.email_edit = QLineEdit()
@@ -244,6 +278,8 @@ class MainWindow(QMainWindow):
         browse = QPushButton("选择目录")
         browse.clicked.connect(self._choose_folder)
         task.addLayout(field_row("保存目录", self.folder_edit, browse))
+        self.email_edit.editingFinished.connect(self._check_resume)
+        self.folder_edit.editingFinished.connect(self._check_resume)
 
         scope_note = QLabel(
             "导出范围：该邮箱全部邮件，含收件箱、已发送、草稿、垃圾邮件、"
@@ -259,7 +295,7 @@ class MainWindow(QMainWindow):
         self.backup_button = QPushButton("开始导出")
         self.backup_button.setObjectName("primary")
         self.backup_button.clicked.connect(lambda: self._start("backup"))
-        self.stop_button = QPushButton("停止")
+        self.stop_button = QPushButton("暂停（可续传）")
         self.stop_button.setObjectName("danger")
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self._stop)
@@ -296,6 +332,43 @@ class MainWindow(QMainWindow):
             self.stat_values[key] = value
         progress_layout.addLayout(stats)
         layout.addWidget(progress_card)
+
+        quota_card, quota_layout = card("Google 接口限速统计")
+        quota_head = QHBoxLayout()
+        self.quota_used_label = QLabel("本分钟配额：—")
+        self.quota_used_label.setObjectName("quotaValue")
+        quota_head.addWidget(self.quota_used_label)
+        quota_head.addStretch(1)
+        self.quota_wait_label = QLabel("")
+        self.quota_wait_label.setStyleSheet("color: #8a5a00; font-weight: 700;")
+        quota_head.addWidget(self.quota_wait_label)
+        quota_layout.addLayout(quota_head)
+        self.quota_bar = QProgressBar()
+        self.quota_bar.setObjectName("quotaBar")
+        self.quota_bar.setRange(0, 100)
+        self.quota_bar.setValue(0)
+        self.quota_bar.setTextVisible(True)
+        self.quota_bar.setFormat("%p%")
+        quota_layout.addWidget(self.quota_bar)
+        quota_stats = QHBoxLayout()
+        self.quota_values: dict[str, QLabel] = {}
+        for key, label_text in [("rate", "当前速率"), ("remaining", "距限速还剩"),
+                                ("eta", "预计剩余时间"), ("cumulative", "本次累计消耗")]:
+            box = QVBoxLayout()
+            value = QLabel("—")
+            value.setProperty("class", "statValue")
+            value.setStyleSheet("font-size: 17px;")
+            label = QLabel(label_text)
+            label.setProperty("class", "statLabel")
+            box.addWidget(value)
+            box.addWidget(label)
+            quota_stats.addLayout(box, 1)
+            self.quota_values[key] = value
+        quota_layout.addLayout(quota_stats)
+        quota_layout.addWidget(self._hint(
+            "程序会主动把速率控制在目标利用率以内，接近上限自动等待，"
+            "被限流时自动退避重试；暂停或中断后点「继续导出」只补未完成的邮件。"))
+        layout.addWidget(quota_card)
         layout.addStretch(1)
         return page
 
@@ -429,6 +502,41 @@ class MainWindow(QMainWindow):
         proxy_layout.addLayout(buttons)
         layout.addWidget(proxy_card)
 
+        quota_card, quota_layout = card("Google 接口配额（限速）")
+        self.quota_profile_combo = QComboBox()
+        for profile in logic.QUOTA_PROFILES:
+            self.quota_profile_combo.addItem(
+                logic.QUOTA_PROFILE_LABELS[profile], profile)
+        self.quota_profile_combo.currentIndexChanged.connect(
+            self._on_quota_profile_changed)
+        quota_layout.addLayout(field_row("配额类型", self.quota_profile_combo))
+        self.quota_units_spin = QSpinBox()
+        self.quota_units_spin.setRange(60, 10000000)
+        self.quota_units_spin.setSingleStep(100)
+        self.quota_units_spin.setSuffix(" 单位/分钟")
+        quota_layout.addLayout(field_row("自定义上限", self.quota_units_spin))
+        target_box = QWidget()
+        target_row = QHBoxLayout(target_box)
+        target_row.setContentsMargins(0, 0, 0, 0)
+        self.quota_target_slider = QSlider(Qt.Orientation.Horizontal)
+        self.quota_target_slider.setRange(10, 100)
+        self.quota_target_spin = QSpinBox()
+        self.quota_target_spin.setRange(10, 100)
+        self.quota_target_spin.setSuffix(" %")
+        self.quota_target_slider.valueChanged.connect(
+            self.quota_target_spin.setValue)
+        self.quota_target_spin.valueChanged.connect(
+            self.quota_target_slider.setValue)
+        target_row.addWidget(self.quota_target_slider, 1)
+        target_row.addWidget(self.quota_target_spin)
+        quota_layout.addLayout(field_row("目标利用率", target_box))
+        quota_layout.addWidget(self._hint(
+            "2026 年 5 月后新建的 Google Cloud 项目为新项目口径：每用户每分钟 "
+            "6,000 配额单位，下载一封完整邮件 60 单位（约 100 封/分钟上限）；"
+            "老项目为 15,000 单位、5 单位/封。目标利用率默认 80%，"
+            "程序接近上限会主动等待，避免撞限流。"))
+        layout.addWidget(quota_card)
+
         config_card, config_layout = card("本地配置")
         self.config_dir_label = QLabel(str(self.config_dir))
         self.config_dir_label.setWordWrap(True)
@@ -489,6 +597,12 @@ class MainWindow(QMainWindow):
         self.proxy_host_edit.setText(s.proxy_host)
         self.proxy_port_edit.setText(str(s.proxy_port) if s.proxy_port else "")
         self.proxy_user_edit.setText(s.proxy_username)
+        index = self.quota_profile_combo.findData(s.quota_profile)
+        self.quota_profile_combo.setCurrentIndex(max(0, index))
+        self.quota_units_spin.setValue(s.quota_units_per_minute)
+        self.quota_target_spin.setValue(s.quota_target_percent)
+        self.quota_target_slider.setValue(s.quota_target_percent)
+        self._on_quota_profile_changed()
         self.mode_radios[s.mode].setChecked(True)
         self.auth_stack.setCurrentIndex(logic.MODES.index(s.mode))
         self._refresh_sa_info()
@@ -507,6 +621,11 @@ class MainWindow(QMainWindow):
         except ValueError:
             s.proxy_port = 0
         s.proxy_username = self.proxy_user_edit.text().strip()
+        if hasattr(self, "quota_profile_combo"):
+            s.quota_profile = self.quota_profile_combo.currentData() \
+                or logic.QUOTA_PROFILE_NEW
+            s.quota_units_per_minute = self.quota_units_spin.value()
+            s.quota_target_percent = self.quota_target_spin.value()
         for mode, radio in self.mode_radios.items():
             if radio.isChecked():
                 s.mode = mode
@@ -521,10 +640,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         if self.process is not None:
             answer = QMessageBox.question(
-                self, "任务运行中", "导出任务仍在运行，确定要退出吗？已下载的邮件会保留。")
+                self, "任务运行中",
+                "导出任务仍在运行，确定要退出吗？进度会保存，"
+                "下次打开可继续导出，已下载的邮件不会重复下载。")
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+            self._persist_export_state("interrupted", force=True)
             self.process.kill()
         self._save_settings()
         event.accept()
@@ -535,6 +657,7 @@ class MainWindow(QMainWindow):
             self, "选择保存目录", self.folder_edit.text() or str(Path.home()))
         if folder:
             self.folder_edit.setText(folder)
+            self._check_resume()
 
     def _choose_credential_file(self, kind: str) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -591,6 +714,134 @@ class MainWindow(QMainWindow):
         if path:
             Path(path).write_text(self.log_view.toPlainText(), encoding="utf-8")
             self.statusBar().showMessage(f"日志已导出：{path}", 4000)
+
+    # --------------------------------------------------- quota / resume
+    def _on_quota_profile_changed(self, _index: int = 0) -> None:
+        if not hasattr(self, "quota_units_spin"):
+            return
+        profile = self.quota_profile_combo.currentData()
+        self.quota_units_spin.setEnabled(
+            profile == logic.QUOTA_PROFILE_CUSTOM)
+
+    def _check_resume(self) -> None:
+        if self.process is not None or not hasattr(self, "resume_box"):
+            return
+        folder = self.folder_edit.text().strip()
+        email = self.email_edit.text().strip()
+        state = logic.detect_unfinished(folder, email)
+        self.export_state = state
+        if state is None:
+            self.resume_box.setVisible(False)
+            return
+        status_text = {
+            "running": "上次导出未完成（程序曾中断）",
+            "interrupted": "上次导出已暂停",
+            "rate_limited": "上次导出因 Google 限速中断",
+            "failed": "上次导出未完全完成",
+        }.get(state.status, "上次导出未完成")
+        self.resume_label.setText(
+            f"{status_text}：已完成 {state.exported} / 共 {state.total or '—'} 封"
+            f"（{state.reconcile_text()}）。继续导出只补未完成的邮件，"
+            "已导出的不会重复下载。")
+        self.resume_box.setVisible(True)
+        # Show saved progress so the numbers are visible before resuming.
+        self.progress.total = state.total
+        self.progress.already = state.already_exported
+        self.progress.backed_up = state.downloaded
+        self.progress.to_backup = max(
+            0, state.total - state.already_exported)
+        self._update_progress_ui()
+        if state.total:
+            self.progress_bar.setValue(
+                min(99, int(state.exported * 100 / state.total)))
+            self.progress_status.setText(
+                f"未完成导出：{state.reconcile_text()}。")
+
+    def _persist_export_state(self, status: str, force: bool = False) -> None:
+        if self.current_action not in ("backup", "") and status == "running":
+            return
+        folder = self.folder_edit.text().strip()
+        if not folder:
+            return
+        now = time.time()
+        if not force and now - self._state_saved_at < 2.0:
+            return
+        self._state_saved_at = now
+        previous = self.export_state
+        state = logic.ExportState(
+            email=self.email_edit.text().strip(),
+            total=self.progress.total or (previous.total if previous else 0),
+            already_exported=self.progress.already,
+            downloaded=self.progress.backed_up,
+            failed=self.progress.failed,
+            status=status,
+            started_at=previous.started_at if previous else "",
+        )
+        logic.save_export_state(folder, state)
+        self.export_state = state
+
+    def _update_quota_ui(self) -> None:
+        if not hasattr(self, "quota_bar"):
+            return
+        quota = self.progress.quota
+        # Before the core reports, show the configured limit.
+        if not quota.total_calls and not quota.used_window:
+            profile = self.settings.quota_profile
+            limit = self.settings.quota_units_per_minute \
+                if profile == logic.QUOTA_PROFILE_CUSTOM \
+                else logic.QUOTA_LIMITS.get(profile, 6000)
+            quota.limit = limit
+            quota.target_limit = int(
+                limit * self.settings.quota_target_percent / 100)
+            quota.remaining_units = limit
+            quota.cost_per_message = logic.QUOTA_COST_PER_MESSAGE.get(
+                profile, 60)
+            quota.remaining_messages = limit // quota.cost_per_message
+        percent = min(100, int(round(quota.percent)))
+        self.quota_bar.setValue(percent)
+        state = "bad" if quota.percent >= 90 else \
+            "warn" if quota.percent >= 70 else "ok"
+        self.quota_bar.setProperty("state", state)
+        self.quota_bar.style().unpolish(self.quota_bar)
+        self.quota_bar.style().polish(self.quota_bar)
+        self.quota_used_label.setText(
+            f"本分钟配额：{quota.used_window:,} / {quota.limit:,} 单位"
+            f"（{quota.percent:.0f}%，目标上限 {quota.target_limit:,}）")
+        rate = logic.messages_per_minute(self.rate_samples)
+        self.quota_values["rate"].setText(
+            f"{rate:.0f} 封/分钟" if rate else "—")
+        self.quota_values["remaining"].setText(
+            f"{quota.remaining_units:,} 单位\n"
+            f"约 {quota.remaining_messages} 封")
+        remaining = self.progress.remaining
+        if not remaining and self.progress.to_backup:
+            remaining = max(0, self.progress.to_backup
+                            - self.progress.backed_up)
+        self.quota_values["eta"].setText(
+            logic.format_duration(
+                logic.eta_seconds(remaining, rate, quota))
+            if remaining else "—")
+        self.quota_values["cumulative"].setText(
+            f"{quota.total_units:,} 单位\n{quota.total_calls} 次调用")
+        self._refresh_wait_label()
+
+    def _refresh_wait_label(self) -> None:
+        if not hasattr(self, "quota_wait_label"):
+            return
+        remaining = self.wait_deadline - time.time()
+        if remaining > 0:
+            self.quota_wait_label.setText(
+                f"限速等待中，约 {int(remaining) + 1} 秒后自动继续…")
+        elif self.progress.quota.state == "daily_limit":
+            self.quota_wait_label.setText("今日配额已用完，进度已保存")
+        else:
+            self.quota_wait_label.setText("")
+
+    def _on_tick(self) -> None:
+        if self.process is not None:
+            self._update_quota_ui()
+        else:
+            self._refresh_wait_label()
 
     # -------------------------------------------------------------- auth
     def _on_mode_changed(self, mode: str) -> None:
@@ -683,7 +934,14 @@ class MainWindow(QMainWindow):
         self.full_output = ""
         self.output_buffer = ""
         self.progress = logic.Progress()
+        self.rate_samples = []
+        self.wait_deadline = 0.0
+        self.stopping = False
+        if action == "backup":
+            self.resume_box.setVisible(False)
+            self._persist_export_state("running", force=True)
         self._update_progress_ui()
+        self._update_quota_ui()
 
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -713,7 +971,9 @@ class MainWindow(QMainWindow):
     def _stop(self) -> None:
         if self.process is None:
             return
-        self._log("用户停止任务。")
+        self.stopping = True
+        self._log("用户暂停导出，进度已保存，可继续导出。")
+        self._persist_export_state("interrupted", force=True)
         self.process.terminate()
         if not self.process.waitForFinished(3000):
             self.process.kill()
@@ -724,6 +984,8 @@ class MainWindow(QMainWindow):
         self.authorize_button.setEnabled(not running)
         self.reauthorize_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
+        if hasattr(self, "resume_button"):
+            self.resume_button.setEnabled(not running)
 
     def _on_output(self) -> None:
         if self.process is None:
@@ -741,9 +1003,27 @@ class MainWindow(QMainWindow):
         text = line.strip()
         if not text:
             return
+        if text.startswith("GYB-STATUS "):
+            # Structured quota/retry status: drive the quota card without
+            # flooding the log page.
+            if logic.parse_progress_line(text, self.progress):
+                quota = self.progress.quota
+                if quota.waiting:
+                    self.wait_deadline = time.time() + quota.wait_seconds
+                elif quota.state in ("ok", "complete"):
+                    self.wait_deadline = 0.0
+                self._update_quota_ui()
+            return
         self._log(text)
         if logic.parse_progress_line(text, self.progress):
+            self.rate_samples.append(
+                (time.time(), self.progress.backed_up
+                 + self.progress.refreshed))
+            self.rate_samples = self.rate_samples[-200:]
             self._update_progress_ui()
+            self._update_quota_ui()
+            if self.current_action == "backup":
+                self._persist_export_state("running")
         if "authentication flow has completed" in text.lower():
             self.authorized = True
             self._refresh_auth_status()
@@ -778,14 +1058,38 @@ class MainWindow(QMainWindow):
             self.output_buffer = ""
         action, self.current_action = self.current_action, ""
         self.process = None
+        self.wait_deadline = 0.0
         self._set_running(False)
         self._log(f"核心程序结束，退出码 {exit_code}。")
         if exit_code == 0:
             self._on_success(action)
         else:
             self.statusBar().showMessage("操作未完成")
-            self.progress_status.setText("操作未完成，详见弹出的说明与运行日志。")
-            self._show_classified_error(exit_code)
+            if action == "backup":
+                if self.stopping:
+                    status = "interrupted"
+                    self.progress_status.setText(
+                        "已暂停，进度已保存。点「继续导出」只补未完成的邮件。")
+                elif exit_code in (20, 21) or \
+                        self.progress.quota.state == "daily_limit":
+                    status = "rate_limited" if exit_code == 21 else "failed"
+                    self.progress_status.setText(
+                        "导出未完全完成，进度已保存，可继续导出补齐差额。")
+                else:
+                    status = "failed"
+                    self.progress_status.setText(
+                        "操作未完成，详见弹出的说明与运行日志；"
+                        "已导出的邮件已保存，可继续导出。")
+                # _persist needs the action context restored briefly.
+                self.current_action = action
+                self._persist_export_state(status, force=True)
+                self.current_action = ""
+                self._check_resume()
+            else:
+                self.progress_status.setText("操作未完成，详见弹出的说明与运行日志。")
+            if not self.stopping:
+                self._show_classified_error(exit_code)
+            self.stopping = False
 
     def _on_success(self, action: str) -> None:
         self.authorized = True
@@ -802,10 +1106,14 @@ class MainWindow(QMainWindow):
         elif action == "backup":
             self.progress.phase = "done"
             self.progress_bar.setValue(100)
+            self.current_action = action
+            self._persist_export_state("completed", force=True)
+            self.current_action = ""
+            state = self.export_state
+            reconcile = state.reconcile_text() if state else ""
             self.progress_status.setText(
-                f"导出完成：本次下载 {self.progress.backed_up} 封，"
-                f"跳过已导出 {self.progress.already} 封。保存目录："
-                f"{self.folder_edit.text()}")
+                f"导出完成：{reconcile}。保存目录：{self.folder_edit.text()}")
+            self.resume_box.setVisible(False)
             QMessageBox.information(self, "导出完成", self.progress_status.text())
         elif action in ("authorize", "check-service-account"):
             self.progress_status.setText("授权检查通过，可以开始统计或导出。")
