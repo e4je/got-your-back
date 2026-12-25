@@ -21,7 +21,7 @@ class ArgsTests(unittest.TestCase):
         self.assertEqual(args[args.index("--action") + 1], "backup")
         self.assertIn("--local-folder", args)
         self.assertNotIn("--service-account", args)
-        self.assertEqual(args[args.index("--config-folder") + 1], "/cfg")
+        self.assertEqual(args[args.index("--config-folder") + 1], str(Path("/cfg")))
 
     def test_service_account_args(self):
         s = settings(mode=logic.MODE_SERVICE_ACCOUNT, service_account_path="/x/sa.json")
@@ -53,7 +53,7 @@ class ExportScopeTests(unittest.TestCase):
     def test_backup_and_count_export_everything(self):
         for action in ("backup", "count"):
             args = logic.build_core_args(settings(), action, Path("/cfg"))
-            self.assertEqual(args[args.index("--search") + 1], "-is:chat")
+            self.assertIn("--search=-is:chat", args)
             self.assertIn("--spam-trash", args)
 
     def test_authorize_does_not_list_mailbox(self):

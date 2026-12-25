@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSlider,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -175,7 +176,10 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_backup_page())
         self.stack.addWidget(self._build_auth_page())
-        self.stack.addWidget(self._build_settings_page())
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(self._build_settings_page())
+        self.stack.addWidget(settings_scroll)
         self.stack.addWidget(self._build_log_page())
         body.addWidget(self.stack, 1)
         root_layout.addLayout(body, 1)
@@ -515,6 +519,13 @@ class MainWindow(QMainWindow):
         self.quota_units_spin.setSingleStep(100)
         self.quota_units_spin.setSuffix(" 单位/分钟")
         quota_layout.addLayout(field_row("自定义上限", self.quota_units_spin))
+        self.batch_mb_spin = QSpinBox()
+        self.batch_mb_spin.setRange(0, 512)
+        self.batch_mb_spin.setSpecialValueText("逐封下载（推荐）")
+        self.batch_mb_spin.setSuffix(" MiB")
+        self.batch_mb_spin.setToolTip(
+            "按预估邮件大小拆批，需额外查询大小。大邮件单独下载，实际内存可能更高。")
+        quota_layout.addLayout(field_row("每批预估大小", self.batch_mb_spin))
         target_box = QWidget()
         target_row = QHBoxLayout(target_box)
         target_row.setContentsMargins(0, 0, 0, 0)
@@ -562,6 +573,7 @@ class MainWindow(QMainWindow):
         page, layout = self._page()
         log_card, log_layout = card("运行日志")
         self.log_view = QPlainTextEdit()
+        self.log_view.setMaximumBlockCount(3000)
         self.log_view.setObjectName("log")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
@@ -600,6 +612,7 @@ class MainWindow(QMainWindow):
         index = self.quota_profile_combo.findData(s.quota_profile)
         self.quota_profile_combo.setCurrentIndex(max(0, index))
         self.quota_units_spin.setValue(s.quota_units_per_minute)
+        self.batch_mb_spin.setValue(s.batch_mb)
         self.quota_target_spin.setValue(s.quota_target_percent)
         self.quota_target_slider.setValue(s.quota_target_percent)
         self._on_quota_profile_changed()
@@ -624,6 +637,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "quota_profile_combo"):
             s.quota_profile = self.quota_profile_combo.currentData() \
                 or logic.QUOTA_PROFILE_NEW
+            s.batch_mb = self.batch_mb_spin.value()
             s.quota_units_per_minute = self.quota_units_spin.value()
             s.quota_target_percent = self.quota_target_spin.value()
         for mode, radio in self.mode_radios.items():
@@ -770,7 +784,8 @@ class MainWindow(QMainWindow):
         previous = self.export_state
         state = logic.ExportState(
             email=self.email_edit.text().strip(),
-            total=self.progress.total or (previous.total if previous else 0),
+            total=(self.progress.total if status == "completed" else
+                   self.progress.total or (previous.total if previous else 0)),
             already_exported=self.progress.already,
             downloaded=self.progress.backed_up,
             failed=self.progress.failed,
@@ -939,7 +954,7 @@ class MainWindow(QMainWindow):
         self.stopping = False
         if action == "backup":
             self.resume_box.setVisible(False)
-            self._persist_export_state("running", force=True)
+            # Wait for core progress before replacing another session's state.
         self._update_progress_ui()
         self._update_quota_ui()
 
@@ -974,9 +989,10 @@ class MainWindow(QMainWindow):
         self.stopping = True
         self._log("用户暂停导出，进度已保存，可继续导出。")
         self._persist_export_state("interrupted", force=True)
-        self.process.terminate()
-        if not self.process.waitForFinished(3000):
-            self.process.kill()
+        process = self.process
+        process.terminate()
+        if not process.waitForFinished(3000):
+            process.kill()
 
     def _set_running(self, running: bool) -> None:
         self.count_button.setEnabled(not running)
@@ -991,7 +1007,7 @@ class MainWindow(QMainWindow):
         if self.process is None:
             return
         chunk = bytes(self.process.readAllStandardOutput()).decode("utf-8", "replace")
-        self.full_output += chunk
+        self.full_output = (self.full_output + chunk)[-131072:]
         self.output_buffer += chunk
         # Core progress uses carriage returns; treat both as line breaks.
         parts = self.output_buffer.replace("\r", "\n").split("\n")
@@ -1014,7 +1030,8 @@ class MainWindow(QMainWindow):
                     self.wait_deadline = 0.0
                 self._update_quota_ui()
             return
-        self._log(text)
+        if not text.startswith("backed up "):
+            self._log(text)
         if logic.parse_progress_line(text, self.progress):
             self.rate_samples.append(
                 (time.time(), self.progress.backed_up
@@ -1053,6 +1070,8 @@ class MainWindow(QMainWindow):
             self._log("核心程序启动失败。")
 
     def _on_finished(self, exit_code: int, _status) -> None:
+        if self.process is not None:
+            self._on_output()
         if self.output_buffer.strip():
             self._handle_line(self.output_buffer)
             self.output_buffer = ""
@@ -1061,6 +1080,12 @@ class MainWindow(QMainWindow):
         self.wait_deadline = 0.0
         self._set_running(False)
         self._log(f"核心程序结束，退出码 {exit_code}。")
+        if (action == "backup" and exit_code == 0 and
+                (self.stopping or _status == QProcess.ExitStatus.CrashExit or
+                 self.progress.quota.state != "complete" or self.progress.failed or
+                 self.progress.backed_up != self.progress.to_backup or
+                 self.progress.total != self.progress.already + self.progress.backed_up)):
+            exit_code = 20
         if exit_code == 0:
             self._on_success(action)
         else:
@@ -1082,7 +1107,8 @@ class MainWindow(QMainWindow):
                         "已导出的邮件已保存，可继续导出。")
                 # _persist needs the action context restored briefly.
                 self.current_action = action
-                self._persist_export_state(status, force=True)
+                if "already in use" not in self.full_output:
+                    self._persist_export_state(status, force=True)
                 self.current_action = ""
                 self._check_resume()
             else:

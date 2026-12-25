@@ -95,8 +95,9 @@ class LimiterTests(unittest.TestCase):
         limiter, clock, _ = self.make(profile="custom",
                                       units_per_minute=100,
                                       target_percent=80)
-        limiter.acquire(500)  # larger than whole budget: allowed once
-        self.assertEqual(limiter.total_units, 500)
+        with self.assertRaises(ValueError):
+            limiter.acquire(500)
+        self.assertEqual(limiter.total_units, 0)
 
     def test_custom_units(self):
         limiter, _, _ = self.make(profile="custom",
@@ -104,22 +105,6 @@ class LimiterTests(unittest.TestCase):
                                   target_percent=50)
         self.assertEqual((limiter.limit, limiter.target_limit),
                          (12000, 6000))
-
-
-class BatchFailureTests(unittest.TestCase):
-    def test_missing_callbacks_recorded(self):
-        class FakeBatch:
-            _order = ["a", "b", "c"]
-        gyb.batch_failures.clear()
-        gyb.batch_succeeded.clear()
-        gyb.batch_succeeded.add("a")
-        gyb.batch_failures.append(
-            {"kind": "backup", "id": "b", "error": "403"})
-        gyb.collect_batch_failures(FakeBatch(), "backup")
-        self.assertEqual(
-            sorted(f["id"] for f in gyb.batch_failures), ["b", "c"])
-        gyb.batch_failures.clear()
-        gyb.batch_succeeded.clear()
 
 
 class RetryTests(unittest.TestCase):

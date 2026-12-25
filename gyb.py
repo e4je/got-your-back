@@ -41,16 +41,12 @@ system_labels = ['INBOX', 'SPAM', 'TRASH', 'UNREAD', 'STARRED', 'IMPORTANT',
                  'SENT', 'DRAFT', 'CATEGORY_PERSONAL', 'CATEGORY_SOCIAL',
                  'CATEGORY_PROMOTIONS', 'CATEGORY_UPDATES', 'CATEGORY_FORUMS']
 thread_msgid_map = {}
-# Per-message failures inside batch requests during backup/refresh.
-# Collected (not raised) so one bad message cannot abort the whole
-# export; main() retries them, and anything still failing is reported
-# as incomplete. Failed messages are not in the local DB, so a rerun
-# resumes them without re-downloading completed mail.
-batch_failures = []
-batch_succeeded = set()
 mbox_extensions = ['mbx', 'mbox', 'eml']
 
 import argparse
+from contextlib import contextmanager, ExitStack
+from email.utils import parsedate_to_datetime
+import tempfile
 from csv import DictReader
 import importlib
 from io import BytesIO
@@ -324,6 +320,16 @@ where last restore left off.')
   if args.quota_profile == 'custom' and args.quota_units_per_minute <= 0:
     parser.error('--quota-profile custom requires '
                  '--quota-units-per-minute greater than 0')
+  if args.memory_limit < 0:
+    parser.error('--memory-limit must be nonnegative')
+  if args.action in ('backup', 'count'):
+    profile = QUOTA_PROFILES[args.quota_profile]
+    limit = (args.quota_units_per_minute if args.quota_profile == 'custom'
+             else profile['units_per_minute'])
+    cost = profile['costs']['gmail.users.messages.' +
+                            ('get' if args.action == 'backup' else 'list')]
+    if limit * args.quota_target_percent // 100 < cost:
+      parser.error('Quota target too low for a single request (need %d units)' % cost)
   if args.keyless_project and args.action != 'create-project':
     parser.error('--keyless-project requires --action create-project')
   if args.impersonate_service_account is not None:
@@ -421,6 +427,7 @@ class QuotaLimiter:
     self.total_calls = 0
     self.waiting_seconds = 0.0
     self._last_emit = 0.0
+    self._next_send = 0.0
     self.lock = threading.Lock()
 
   def _prune(self, now):
@@ -459,12 +466,17 @@ class QuotaLimiter:
     """Record cost, waiting proactively if it would exceed the target."""
     if cost <= 0:
       return 0.0
+    if cost > self.target_limit:
+      raise ValueError('Request costs %d units, above quota target %d. '
+                       'Reduce --batch-size or increase the quota target.'
+                       % (cost, self.target_limit))
     waited = 0.0
     while True:
       with self.lock:
         now = self.clock()
         used = self.used_window(now)
-        if used + cost <= self.target_limit or not self._window:
+        if used + cost <= self.target_limit and now >= self._next_send:
+          self._next_send = now + cost * 60.0 / self.target_limit
           self._window.append((now, cost))
           self.total_units += cost
           self.total_calls += calls
@@ -473,21 +485,24 @@ class QuotaLimiter:
         # Seconds until enough of the window expires to fit this cost.
         excess = used + cost - self.target_limit
         freed = 0
-        wait = 60.0
+        wait = max(0.0, self._next_send - now)
         for ts, units in self._window:
+          if excess <= 0:
+            break
           freed += units
           if freed >= excess:
-            wait = max(0.05, ts + 60.0 - now)
+            wait = max(wait, 0.05, ts + 60.0 - now)
             break
       # Wait outside the lock, emitting a countdown about once a second.
       self.waiting_seconds = wait
-      self._maybe_emit("waiting", wait, force=True)
+      if wait >= 1:
+        self._maybe_emit("waiting", wait, force=True)
       step = min(1.0, wait)
       self.sleep(step)
       waited += step
       if wait > step:
         self._maybe_emit("waiting", wait - step)
-    self._maybe_emit("ok", 0.0, force=waited > 0)
+    self._maybe_emit("ok", 0.0, force=waited >= 1)
     return waited
 
 
@@ -927,7 +942,7 @@ def buildGAPIServiceObject(api, soft_errors=False):
     if api != 'gmail':
       sys.exit('Keyless access requires Gmail')
     credentials = impersonated_credentials.Credentials(
-        source_credentials=getCloudCredentials(None),
+        source_credentials=getCloudCredentials(None, renewable=True),
         target_principal=options.impersonate_service_account,
         target_scopes=['https://www.googleapis.com/auth/gmail.readonly'],
         subject=auth_as)
@@ -987,7 +1002,8 @@ def retry_decision(http_status, reason, retry_reasons=()):
     return 'daily_limit'
   if http_status == 429 or http_status >= 500:
     return 'retry'
-  if reason in RETRYABLE_REASONS or reason in retry_reasons:
+  if (reason in RETRYABLE_REASONS or reason in retry_reasons
+      or http_status in retry_reasons):
     return 'retry'
   # Google sometimes reports per-minute quota as 403 + quota wording.
   if http_status == 403 and 'quota' in reason.lower():
@@ -1001,11 +1017,37 @@ def backoff_seconds(n, rand=None):
   return min(60.0, float(2 ** n)) + rand()
 
 
-def _backoff(n, retries, reason, sleep=None, emit=None):
+def retry_after(error):
+  value = getattr(error, 'resp', {}).get('retry-after')
+  if not value:
+    return 0
+  try:
+    return max(0, int(value))
+  except (ValueError, TypeError):
+    try:
+      return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+      return 0
+
+
+def http_details(error):
+  status = int(error.resp.status)
+  try:
+    detail = json.loads(error.content)['error']
+    reason = (detail.get('errors') or [{}])[0].get('reason')
+    if not reason:
+      reason = next((d['reason'] for d in detail.get('details', [])
+                     if 'reason' in d), detail.get('status', status))
+    return status, reason, detail.get('message', reason)
+  except (ValueError, AttributeError, KeyError, TypeError, IndexError):
+    return status, status, 'HTTP request failed'
+
+
+def _backoff(n, retries, reason, sleep=None, emit=None, minimum=0):
   """Wait with countdown status lines; returns seconds waited."""
   sleep = sleep or time.sleep
   emit = emit if emit is not None else emit_status
-  wait = backoff_seconds(n)
+  wait = max(minimum, backoff_seconds(n))
   sys.stderr.write(
       '\nTemp error %s. Backing off %s seconds (attempt %s/%s)...\n'
       % (reason, int(wait), n + 1, retries))
@@ -1055,19 +1097,7 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
       total_waited += _backoff(n, retries, e)
       continue
     except googleapiclient.errors.HttpError as e:
-      try:
-        error = json.loads(e.content.decode('utf-8'))
-        reason = error['error']['errors'][0]['reason']
-        http_status = error['error']['code']
-        message = error['error']['errors'][0]['message']
-      except (KeyError, IndexError, TypeError, AttributeError,
-              json.decoder.JSONDecodeError, UnicodeDecodeError):
-        try:
-          http_status = int(e.resp['status'])
-        except Exception:
-          http_status = 0
-        reason = http_status
-        message = e.content
+      http_status, reason, message = http_details(e)
       if reason in throw_reasons:
         raise
       decision = retry_decision(http_status, reason, retry_reasons)
@@ -1087,7 +1117,10 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
         sys.exit(21)
       if decision == 'retry' and n != retries and \
           total_waited < MAX_RETRY_WAIT_SECONDS:
-        total_waited += _backoff(n, retries, reason)
+        delay = retry_after(e)
+        if max(delay, backoff_seconds(n, lambda: 1)) > MAX_RETRY_WAIT_SECONDS - total_waited:
+          sys.exit('Retry-After exceeds wait budget. Resume later.')
+        total_waited += _backoff(n, retries, reason, minimum=delay)
         continue
       sys.stderr.write('\n%s: %s - %s\n' % (http_status, message, reason))
       if soft_errors:
@@ -1312,13 +1345,13 @@ class ShortURLFlow(google_auth_oauthlib.flow.InstalledAppFlow):
                 break
             except Exception as e:
                 if not userInput:
-                    controlflow.system_error_exit(8, str(e))
-                display.print_error(str(e))
+                    sys.exit('OAuth token exchange failed: ' + type(e).__name__)
+                print('OAuth exchange failed. Check the code and try again.')
                 _wait_for_user_input(d)
         sys.stdout.write(MESSAGE_AUTHENTICATION_COMPLETE)
         return self.credentials
 
-def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=None):
+def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=None, consent=False):
     token_uri = 'https://oauth2.googleapis.com/token'
     if os.environ.get('GOOGLE_API_CLIENT_CERTIFICATE') and \
        os.environ.get('GOOGLE_API_CLIENT_PRIVATE_KEY'):
@@ -1333,6 +1366,8 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
       }
     flow = ShortURLFlow.from_client_config(client_config, scopes, autogenerate_code_verifier=True)
     kwargs = {'access_type': access_type}
+    if consent:
+        kwargs['prompt'] = 'consent'
     if login_hint:
         kwargs['login_hint'] = login_hint
     # Needs to be set so oauthlib doesn't puke when Google changes our scopes
@@ -1340,11 +1375,19 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
     flow.run_dual(use_console_flow=True, **kwargs)
     return flow.credentials
 
-def getCloudCredentials(login_hint):
+def getCloudCredentials(login_hint, renewable=False):
   scope = 'https://www.googleapis.com/auth/cloud-platform'
   client_id = '297408095146-fug707qsjv4ikron0hugpevbrjhkmsk7.apps.googleusercontent.com'
   client_secret = 'qM3dP8f_4qedwzWQE1VR4zzU'
-  return _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
+  if not renewable:
+    return _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
+  # google-auth refreshes this source when renewing the delegated subject.
+  # Never serialize the operator's cloud-platform token.
+  source = _run_oauth_flow(client_id, client_secret, scope, 'offline',
+                           login_hint, consent=True)
+  if not source.refresh_token:
+    sys.exit('No refresh token issued. Reauthorize before starting the export.')
+  return source
 
 
 def getCRMService(login_hint):
@@ -1770,23 +1813,49 @@ go grab a cup of coffee and then try this command again.
   print(scopes_failed)
   sys.exit(3)
 
+def ensure_checksums(conn):
+  conn.execute("""CREATE TABLE IF NOT EXISTS eml_checksums (
+                  uid TEXT PRIMARY KEY, sha256 TEXT NOT NULL)""")
+
+
 def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder):
-    try:
-      sqlcur.execute('''
-         SELECT message_filename FROM uids NATURAL JOIN messages
-                where uid = ?''', ((message_num),))
-    except sqlite3.OperationalError as e:
-      if e.message == 'no such table: messages':
-        print("\n\nError: your backup database file appears to be corrupted.")
-      else:
-        print("SQL error:%s" % e)
-      sys.exit(8)
-    sqlresults = sqlcur.fetchall()
-    for x in sqlresults:
-      filename = x[0]
-      if os.path.isfile(os.path.join(backup_folder, filename)):
-        return True
+  row = sqlcur.execute("""SELECT message_filename FROM uids NATURAL JOIN messages
+                          WHERE uid = ?""", (message_num,)).fetchone()
+  if not row:
     return False
+  path = os.path.join(backup_folder, row[0])
+  if not os.path.isfile(path) or not os.path.getsize(path):
+    return False
+  # Older databases have no digests. Do not manufacture a trusted digest
+  # from an unverified legacy file or force a full historical redownload.
+  if not sqlcur.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='eml_checksums'").fetchone():
+    return True
+  expected = sqlcur.execute("SELECT sha256 FROM eml_checksums WHERE uid=?",
+                            (message_num,)).fetchone()
+  if not expected:
+    return True
+  digest = hashlib.sha256()
+  with open(path, 'rb') as source:
+    for chunk in iter(lambda: source.read(1024 * 1024), b''):
+      digest.update(chunk)
+  return digest.hexdigest() == expected[0]
+
+
+def write_eml(path, data):
+  directory = os.path.dirname(path)
+  os.makedirs(directory, exist_ok=True)
+  tmp = tempfile.NamedTemporaryFile(dir=directory, suffix='.part', delete=False)
+  try:
+    with tmp:
+      tmp.write(data)
+      tmp.flush()
+      os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+  finally:
+    if os.path.exists(tmp.name):
+      os.unlink(tmp.name)
+
 
 def get_db_settings(sqlcur):
   try:
@@ -2004,29 +2073,22 @@ def labelsToLabelIds(labels):
         parent_label = parent_label[:parent_label.rfind('/')]
   return labelIds
 
-def refresh_message(request_id, response, exception):
-  if exception is not None:
-    batch_failures.append({'kind': 'refresh',
-                           'id': request_id, 'error': str(exception)})
-    print('refresh failed for %s: %s' % (request_id, exception))
-    return
-  else:
-    batch_succeeded.add(request_id)
-    if 'labelIds' in response:
-      labels = labelIdsToLabels(response['labelIds'])
-      sqlcur.execute('DELETE FROM current_labels')
-      sqlcur.executemany(
-           'INSERT INTO current_labels (label) VALUES (?)',
-              ((label,) for label in labels))
-      sqlcur.execute("""DELETE FROM labels where message_num = 
-                   (SELECT message_num from uids where uid = ?)
-                    AND label NOT IN current_labels""", ((response['id']),))
-      sqlcur.execute("""INSERT INTO labels (message_num, label) 
-            SELECT message_num, label from uids, current_labels 
-               WHERE uid = ? AND label NOT IN 
-               (SELECT label FROM labels 
-                  WHERE message_num = uids.message_num)""",
-                  ((response['id']),))
+def refresh_message(response):
+  if 'labelIds' in response:
+    labels = labelIdsToLabels(response['labelIds'])
+    sqlcur.execute('DELETE FROM current_labels')
+    sqlcur.executemany(
+         'INSERT INTO current_labels (label) VALUES (?)',
+            ((label,) for label in labels))
+    sqlcur.execute("""DELETE FROM labels where message_num =
+                 (SELECT message_num from uids where uid = ?)
+                  AND label NOT IN current_labels""", ((response['id']),))
+    sqlcur.execute("""INSERT INTO labels (message_num, label)
+          SELECT message_num, label from uids, current_labels
+             WHERE uid = ? AND label NOT IN
+             (SELECT label FROM labels
+                WHERE message_num = uids.message_num)""",
+                ((response['id']),))
 
 def restored_message(request_id, response, exception):
   if exception is not None:
@@ -2107,71 +2169,151 @@ def backup_chat(request_id, response, exception):
        INSERT INTO labels (message_num, label) VALUES (?, ?)""",
                           (message_num, label))
 
-def backup_message(request_id, response, exception):
-  if exception is not None:
-    batch_failures.append({'kind': 'backup',
-                           'id': request_id, 'error': str(exception)})
-    print('backup failed for %s: %s' % (request_id, exception))
+def backup_message(response):
+  uid = response['id']
+  labels = labelIdsToLabels(response.get('labelIds', []))
+  timestamp = int(response['internalDate']) / 1000
+  date = time.gmtime(timestamp)
+  try:
+    local_date = datetime.datetime.fromtimestamp(timestamp)
+  except (OSError, IOError, OverflowError):
+    local_date = datetime.datetime.fromtimestamp(86400)
+  relative = os.path.join(str(date.tm_year), str(date.tm_mon),
+                          str(date.tm_mday), uid + '.eml')
+  encoded = response['raw']
+  if isinstance(encoded, str):
+    encoded = encoded.encode('ascii')
+  raw = base64.b64decode(encoded + b'=' * (-len(encoded) % 4),
+                         altchars=b'-_', validate=True)
+  if not raw:
+    raise ValueError('Empty Gmail message')
+  write_eml(os.path.join(options.local_folder, relative), raw)
+  # Repair in place to avoid duplicate restore records after corruption.
+  old = sqlcur.execute('SELECT message_num FROM uids WHERE uid=?', (uid,)).fetchone()
+  if old:
+    number = old[0]
+    sqlcur.execute('UPDATE messages SET message_filename=?, message_internaldate=? '
+                   'WHERE message_num=?', (relative, local_date, number))
+    sqlcur.execute('DELETE FROM labels WHERE message_num=?', (number,))
   else:
-    batch_succeeded.add(request_id)
-    labelIds = response.get('labelIds', [])
-    if 'CHATS' in labelIds or 'CHAT' in labelIds: # skip CHATS
+    sqlcur.execute('INSERT INTO messages(message_filename, message_internaldate) '
+                   'VALUES (?, ?)', (relative, local_date))
+    number = sqlcur.lastrowid
+    sqlcur.execute('INSERT INTO uids(message_num, uid) VALUES (?, ?)', (number, uid))
+  sqlcur.executemany('INSERT OR IGNORE INTO labels(message_num,label) VALUES (?,?)',
+                     ((number, label) for label in labels))
+  sqlcur.execute('INSERT OR REPLACE INTO eml_checksums VALUES (?, ?)',
+                 (uid, hashlib.sha256(raw).hexdigest()))
+
+
+def read_batch(ids, kind, save, failed, progress):
+  """Retry only missing or transiently failed GETs before the next batch."""
+  fields = {'backup': 'id,labelIds,internalDate,raw', 'refresh': 'id,labelIds',
+            'size': 'id,sizeEstimate'}[kind]
+  pending = list(ids)
+  waited = 0
+  for attempt in range(1, 11):
+    replies = {}
+    def collect(uid, response, error):
+      replies[uid] = (response, error)
+
+    batch = gmail.new_batch_http_request()
+    for uid in pending:
+      request = gmail.users().messages().get(
+        userId='me', id=uid, format='raw' if kind == 'backup' else 'minimal',
+        fields=fields)
+      batch.add(request, callback=collect, request_id=uid)
+    # Whole-batch failures are handled by callGAPI, including daily limits.
+    callGAPI(batch, None)
+    retry = []
+    daily = False
+    denied = None
+    delay = 0
+    saved = 0
+    for uid in pending:
+      data, error = replies.pop(uid, (None, None))
+      if error is None and data and data.get('id') == uid:
+        if kind == 'backup' and set(data.get('labelIds', [])) & {'CHAT', 'CHATS'}:
+          failed.add(uid)
+          continue
+        save(data)
+        saved += 1
+        continue
+      decision = 'retry'
+      if isinstance(error, googleapiclient.errors.HttpError):
+        status, reason, _ = http_details(error)
+        decision = retry_decision(status, reason)
+        if decision == 'retry':
+          delay = max(delay, retry_after(error))
+        elif decision == 'daily_limit':
+          daily = True
+        elif status in (401, 403):
+          # googleapiclient has already refreshed and replayed a 401.
+          denied = status
+        else:
+          print('Message %s failed: HTTP %s (%s)' % (uid, status, reason))
+      if decision == 'retry':
+        retry.append(uid)
+      else:
+        failed.add(uid)
+    sqlconn.commit()
+    progress(saved)
+    del batch, replies, data, error
+    if daily:
+      emit_status({'type': 'quota', 'state': 'daily_limit', 'wait_seconds': 0})
+      sys.exit(21)
+    if denied:
+      sys.exit('Invalid credentials (401). Reauthorize and resume.' if denied == 401
+               else 'Access denied (403). Check Gmail permissions before resuming.')
+    if not retry:
       return
-    labels = labelIdsToLabels(labelIds)
-    message_file_name = "%s.eml" % (response['id'])
-    message_time = int(response['internalDate'])/1000
-    message_date = time.gmtime(message_time)
-    try:
-      time_for_sqlite = datetime.datetime.fromtimestamp(message_time)
-    except (OSError, IOError, OverflowError):
-      time_for_sqlite = datetime.datetime.fromtimestamp(86400) # minimal value Win accepts
-    message_rel_path = os.path.join(str(message_date.tm_year),
-                                    str(message_date.tm_mon),
-                                    str(message_date.tm_mday))
-    message_rel_filename = os.path.join(message_rel_path,
-                                        message_file_name)
-    message_full_path = os.path.join(options.local_folder,
-                                     message_rel_path)
-    message_full_filename = os.path.join(options.local_folder,
-                                     message_rel_filename)
-    if not os.path.isdir(message_full_path):
-      os.makedirs(message_full_path)
-    raw_message = str(response['raw'])
-    full_message = base64.urlsafe_b64decode(raw_message)
-    with open(message_full_filename, 'wb') as f:
-      f.write(full_message)
-    sqlcur.execute("""
-             INSERT INTO messages (
-                         message_filename, 
-                         message_internaldate) VALUES (?, ?)""",
-                        (message_rel_filename,
-                         time_for_sqlite))
-    message_num = sqlcur.lastrowid
-    sqlcur.execute("""
-             REPLACE INTO uids (message_num, uid) VALUES (?, ?)""",
-                               (message_num, response['id']))
-    for label in labels:
-      sqlcur.execute("""
-           INSERT INTO labels (message_num, label) VALUES (?, ?)""",
-                              (message_num, label))
+    if attempt == 10 or waited + max(delay, backoff_seconds(attempt, lambda: 1)) > MAX_RETRY_WAIT_SECONDS:
+      emit_status({'type': 'incomplete', 'failed': len(failed) + len(retry)})
+      sys.exit(20)
+    waited += _backoff(attempt, 10, 'batch failures', minimum=delay)
+    pending = retry
 
-def collect_batch_failures(gbatch, kind):
-  """Record batch members whose callback never succeeded.
 
-  If a whole batch execute() fails (soft error), no callbacks fire;
-  without this the run would silently skip those messages and still
-  report success. Missing members become failures for the retry rounds
-  (and, failing that, for the next incremental run).
-  """
-  known_failed = {f['id'] for f in batch_failures}
-  for request_id in list(gbatch._order):
-    if request_id not in batch_succeeded and \
-        request_id not in known_failed:
-      batch_failures.append({
-          'kind': kind.get(request_id, 'backup')
-                  if isinstance(kind, dict) else kind,
-          'id': request_id, 'error': 'batch request failed'})
-  batch_succeeded.clear()
+def download_messages(ids, kind, failed):
+  limiter = get_quota_limiter()
+  method = 'gmail.users.messages.get'
+  if kind == 'refresh':
+    method += '.metadata'
+  cost = quota_cost(method, profile=limiter.profile)
+  size = min(options.batch_size, limiter.target_limit // cost)
+  done = 0
+  def progress(count):
+    nonlocal done
+    done += count
+    verb = 'backed up' if kind == 'backup' else 'refreshed'
+    rewrite_line('%s %s of %s messages' % (verb, done, len(ids)))
+
+  budget = options.memory_limit * 1024 * 1024 if kind == 'backup' else 0
+  save = backup_message if kind == 'backup' else refresh_message
+  for start in range(0, len(ids), size):
+    chunk = ids[start:start + size]
+    if not budget or len(chunk) == 1:
+      read_batch(chunk, kind, save, failed, progress)
+      continue
+    # Probe only the next chunk. A single oversized message travels alone.
+    sizes = {}
+    def remember(data):
+      sizes[data['id']] = int(data['sizeEstimate'])
+    read_batch(chunk, 'size', remember, failed, lambda n: None)
+    group = []
+    used = 0
+    for uid in chunk:
+      if uid not in sizes:
+        continue
+      if group and used + sizes[uid] > budget:
+        read_batch(group, kind, save, failed, progress)
+        group = []
+        used = 0
+      group.append(uid)
+      used += sizes[uid]
+    if group:
+      read_batch(group, kind, save, failed, progress)
+  print()
 
 
 def _createHttpObj(cache=None, timeout=600):
@@ -2371,9 +2513,52 @@ def convert_timestamp(val):
         else:
             raise v
 
+@contextmanager
+def export_lock(resource):
+  """Process-scoped advisory lock. The OS releases it even on GUI kill."""
+  key = hashlib.sha256(resource.encode('utf-8')).hexdigest()
+  directory = os.path.join(tempfile.gettempdir(), 'gyb-locks')
+  os.makedirs(directory, mode=0o700, exist_ok=True)
+  with open(os.path.join(directory, key), 'a+b') as handle:
+    try:
+      if os.name == 'nt':
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+      else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+      sys.exit('Mailbox or backup folder already in use. Close the other export first.')
+    yield
+
+
 def main(argv):
-  global options, gmail
+  global options, _quota_limiter
   options = SetupOptionParser(argv)
+  _quota_limiter = None
+  with ExitStack() as locks:
+    if options.action in ('count', 'backup') and options.email and not (
+        options.version or options.shortversion):
+      locks.enter_context(export_lock('mail:' + options.email.strip().casefold()))
+      if options.action == 'backup':
+        folder = options.local_folder
+        if folder == 'XXXuse-email-addressXXX':
+          folder = 'GYB-GMail-Backup-' + options.email
+        locks.enter_context(export_lock('dir:' + os.path.normcase(os.path.realpath(folder))))
+    if options.action != 'backup':
+      return run_action()
+    try:
+      return run_action()
+    finally:
+      # Closing rolls back only uncommitted rows. A later run can replace
+      # an orphan EML left after an interruption between replace and commit.
+      if 'sqlconn' in globals():
+        sqlconn.close()
+
+
+def run_action():
+  global gmail
   if options.debug:
     httplib2.debuglevel = 4
 
@@ -2491,123 +2676,32 @@ def main(argv):
       os.mkdir(backup_path)
     messages_to_backup = []
     messages_to_refresh = []
-    # Determine which messages from the search we haven't processed before.
+    # A changing mailbox may return a UID on more than one page.
+    messages_to_process = dict.fromkeys(m['id'] for m in messages_to_process)
     print("GYB needs to examine %s messages" % len(messages_to_process))
     for message_num in messages_to_process:
-      if not newDB and message_is_backed_up(message_num['id'], sqlcur, sqlconn,
+      if not newDB and message_is_backed_up(message_num, sqlcur, sqlconn,
         options.local_folder):
-        messages_to_refresh.append(message_num['id'])
+        messages_to_refresh.append(message_num)
       else:
-        messages_to_backup.append(message_num['id'])
+        messages_to_backup.append(message_num)
     print("GYB already has a backup of %s messages" %
       (len(messages_to_process) - len(messages_to_backup)))
     backup_count = len(messages_to_backup)
     print("GYB needs to backup %s messages" % backup_count)
-    if options.memory_limit:
-      memory_limit = options.memory_limit * 1024 * 1024
-      message_sizes = getSizeOfMessages(messages_to_backup, gmail)
-      request_size = 0
-    backed_up_messages = 0
-    gbatch = gmail.new_batch_http_request()
-    for a_message in messages_to_backup:
-      if options.memory_limit:
-        request_size += message_sizes[a_message]
-      if len(gbatch._order) == options.batch_size or (options.memory_limit and request_size >= memory_limit):
-        callGAPI(gbatch, None, soft_errors=True)
-        collect_batch_failures(gbatch, 'backup')
-        gbatch = gmail.new_batch_http_request()
-        sqlconn.commit()
-        if options.memory_limit:
-          request_size = message_sizes[a_message]
-        rewrite_line("backed up %s of %s messages" %
-          (backed_up_messages, backup_count))
-      gbatch.add(gmail.users().messages().get(userId='me',
-        id=a_message, format='raw',
-        fields='id,labelIds,internalDate,raw'),
-        callback=backup_message, request_id=a_message)
-      backed_up_messages += 1
-    if len(gbatch._order) > 0:
-      callGAPI(gbatch, None, soft_errors=True)
-      collect_batch_failures(gbatch, 'backup')
-      sqlconn.commit()
-      rewrite_line("backed up %s of %s messages" %
-        (backed_up_messages, backup_count))
-    print("\n")
- 
+    ensure_checksums(sqlconn)
+    failed = set()
+    download_messages(messages_to_backup, 'backup', failed)
     if not options.refresh:
       messages_to_refresh = []
-    refreshed_messages = 0
-    refresh_count = len(messages_to_refresh)
-    print("GYB needs to refresh %s messages" % refresh_count)
-    sqlcur.executescript("""
-       CREATE TEMP TABLE current_labels (label TEXT);
-    """)
-    gbatch = gmail.new_batch_http_request()
-    for a_message in messages_to_refresh:
-      gbatch.add(gmail.users().messages().get(userId='me',
-        id=a_message, format='minimal',
-        fields='id,labelIds'),
-        callback=refresh_message, request_id=a_message)
-      refreshed_messages += 1
-      if len(gbatch._order) == options.batch_size:
-        callGAPI(gbatch, None, soft_errors=True)
-        collect_batch_failures(gbatch, 'refresh')
-        gbatch = gmail.new_batch_http_request()
-        sqlconn.commit()
-        rewrite_line("refreshed %s of %s messages" %
-          (refreshed_messages, refresh_count))
-    if len(gbatch._order) > 0:
-      callGAPI(gbatch, None, soft_errors=True)
-      collect_batch_failures(gbatch, 'refresh')
-      sqlconn.commit()
-      rewrite_line("refreshed %s of %s messages" %
-        (refreshed_messages, refresh_count))
-    print("\n")
-
-    # Retry per-message batch failures (e.g. individual 403/429 inside a
-    # batch) instead of silently dropping them. Completed messages are
-    # already committed to the local DB and are never re-downloaded.
-    for retry_round in range(1, 3):
-      if not batch_failures:
-        break
-      failures = list(batch_failures)
-      failure_kinds = {f['id']: f['kind'] for f in failures}
-      del batch_failures[:]
-      print("Retrying %s failed messages (round %s/2)..." %
-            (len(failures), retry_round))
-      _backoff(retry_round + 2, 2, 'batch failures')
-      gbatch = gmail.new_batch_http_request()
-      for failure in failures:
-        if failure['kind'] == 'backup':
-          gbatch.add(gmail.users().messages().get(userId='me',
-            id=failure['id'], format='raw',
-            fields='id,labelIds,internalDate,raw'),
-            callback=backup_message, request_id=failure['id'])
-        else:
-          gbatch.add(gmail.users().messages().get(userId='me',
-            id=failure['id'], format='minimal',
-            fields='id,labelIds'),
-            callback=refresh_message, request_id=failure['id'])
-        if len(gbatch._order) == options.batch_size:
-          callGAPI(gbatch, None, soft_errors=True)
-          collect_batch_failures(gbatch, failure_kinds)
-          gbatch = gmail.new_batch_http_request()
-          sqlconn.commit()
-      if len(gbatch._order) > 0:
-        callGAPI(gbatch, None, soft_errors=True)
-        collect_batch_failures(gbatch, failure_kinds)
-        sqlconn.commit()
-    limiter = get_quota_limiter()
-    emit_status(dict(limiter.snapshot(
-        'incomplete' if batch_failures else 'complete'),
-        type='quota'))
-    if batch_failures:
-      failed_ids = sorted({f['id'] for f in batch_failures
-                           if f['kind'] == 'backup'})
-      print("GYB backup incomplete: %s messages still failed. "
-            "Rerun to resume; completed mail will not re-download."
-            % len(failed_ids))
-      emit_status({"type": "incomplete", "failed": len(failed_ids),
+    print("GYB needs to refresh %s messages" % len(messages_to_refresh))
+    if messages_to_refresh:
+      sqlcur.execute("CREATE TEMP TABLE current_labels (label TEXT)")
+      download_messages(messages_to_refresh, 'refresh', failed)
+    emit_status(get_quota_limiter().snapshot('incomplete' if failed else 'complete'))
+    if failed:
+      print("GYB backup incomplete: %s messages still failed." % len(failed))
+      emit_status({"type": "incomplete", "failed": len(failed),
                    "total": len(messages_to_process)})
       sys.exit(20)
 
@@ -3269,8 +3363,9 @@ if __name__ == '__main__':
       raise
   except KeyboardInterrupt:
     try:
-      sqlconn.commit()
-      sqlconn.close()
+      if options.action != 'backup':
+        sqlconn.commit()
+        sqlconn.close()
       print()
     except NameError:
       pass
