@@ -58,8 +58,10 @@ python gyb.py --action backup --email user@example.com --impersonate-service-acc
 ```
 
 Sign in as the authorized operator when prompted. This mode uses interactive
-Cloud OAuth for each invocation and is intended for short runs. It does not
-persist a refresh token for unattended jobs. Only count and backup are supported.
+Cloud OAuth for each invocation. Consent is requested so google-auth can
+renew the operator credential during a long export. The operator refresh
+token stays in process memory only. If consent expires or is revoked, sign
+in again and resume in the same folder. Only count and backup are supported.
 The original --service-account file-based workflow remains available.
 
 ## 桌面 GUI（第一版）
@@ -89,13 +91,21 @@ python gyb_gui.py
   并调目标利用率（默认 80%）：程序在核心 API 层按方法成本计数、用滑动
   窗口主动限速，接近上限先等待而不是撞 403；真被限流
   （403 `userRateLimitExceeded`/`rateLimitExceeded`、429、5xx、网络错误）
-  会指数退避+抖动自动重试并显示倒计时，批量请求里单封失败会收集后
-  自动重试两轮。每日配额耗尽（`dailyLimitExceeded`）无法靠等待恢复，
+  会指数退避并显示倒计时。单封临时失败会在下一批前单独重试，遵守
+  Retry-After，最多尝试 10 次。每日配额耗尽（`dailyLimitExceeded`）无法靠等待恢复，
   界面会明确提示并保存进度，配额重置后继续导出即可。命令行同样可用：
   `--quota-profile {new,legacy,custom}`、`--quota-units-per-minute N`、
   `--quota-target-percent N`，核心周期性输出 `GYB-STATUS {...}` 状态行。
+- **下载批次**：GUI 默认逐封下载。设置页「每批预估大小」大于零时，
+  先查询大小再分批（额外消耗配额），超过预算的单封邮件独立下载。
+  这是邮件大小估算，不是进程内存硬上限。CLI 默认每批最多 10 封，可指定
+  `--batch-size 1` 或 `--memory-limit 32`。批次会根据目标配额自动缩小并
+  分散发送。使用相同临时目录的本机进程会互斥访问同一邮箱或备份目标。
+  配额统计只覆盖本次运行，不汇总其他设备、其他客户端或重启前的请求。
 - **断点续传**：已导出邮件记录在保存目录的 `msg-db.sqlite` 中（核心增量
-  机制，含文件存在校验），界面另在保存目录维护
+  机制）。新邮件先写同目录临时文件，落盘后原子替换，提交数据库后更新进度。
+  续传时校验 SHA-256，缺失、为空或摘要不符的文件会重新下载。旧备份没有
+  摘要时仅检查文件存在且非空。界面另在保存目录维护
   `.gyb-export-state.json`（邮箱、总数、已导出、跳过、本次下载、状态、
   更新时间）。暂停、崩溃、关窗口或被限速中断后，重新打开界面或选同一
   目录会提示「上次导出未完成：已完成 X / 共 Y」并提供「继续导出」，

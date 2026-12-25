@@ -103,6 +103,7 @@ class GuiSettings:
     proxy_username: str = ""
     # NOTE: proxy password is intentionally not a field; it is kept in
     # memory only for the current run.
+    batch_mb: int = 0  # 0 means one raw message per request
     quota_profile: str = QUOTA_PROFILE_NEW
     quota_units_per_minute: int = 6000   # only used by custom profile
     quota_target_percent: int = 80       # proactive throttle target
@@ -115,6 +116,10 @@ class GuiSettings:
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         clean = {k: v for k, v in (data or {}).items() if k in known}
         settings = cls(**clean)
+        try:
+            settings.batch_mb = max(0, min(512, int(settings.batch_mb)))
+        except (ValueError, TypeError):
+            settings.batch_mb = 0
         if settings.mode not in MODES:
             settings.mode = MODE_PERSONAL
         if settings.proxy_type not in ("none", "http", "socks5"):
@@ -160,6 +165,9 @@ def save_settings(settings: GuiSettings, config_dir: Path | None = None) -> Path
 def validate_settings(settings: GuiSettings, action: str) -> list[str]:
     """Return Chinese validation problems; empty list means OK to run."""
     problems: list[str] = []
+    if (action == "backup" and settings.quota_profile == QUOTA_PROFILE_CUSTOM
+            and settings.quota_units_per_minute * settings.quota_target_percent < 6000):
+        problems.append("自定义上限乘以目标利用率后须至少为 60 单位，才能下载一封完整邮件。")
     if not EMAIL_RE.match((settings.email or "").strip()):
         problems.append("请填写有效的邮箱地址。")
     if action == "backup" and not (settings.local_folder or "").strip():
@@ -202,8 +210,11 @@ def build_core_args(
         "--config-folder", str(config_dir),
     ]
     if core_action in ("count", "backup"):
-        args += ["--search", AUTHORIZE_SEARCH if action == "authorize"
-                 else EXPORT_SEARCH]
+        # A separate -is:chat argument is parsed as an option by argparse.
+        if action == "authorize":
+            args += ["--search", AUTHORIZE_SEARCH]
+        else:
+            args.append("--search=" + EXPORT_SEARCH)
         if action != "authorize":
             # Whole-mailbox export: always include spam and trash.
             args.append("--spam-trash")
@@ -214,6 +225,10 @@ def build_core_args(
         # burn the budget on resume runs. Labels are captured when a
         # message is first downloaded.
         args.append("--fast-incremental")
+        if settings.batch_mb:
+            args += ["--memory-limit", str(settings.batch_mb)]
+        else:
+            args += ["--batch-size", "1"]
     # Proactive quota throttling + statistics in the core.
     args += ["--quota-profile", settings.quota_profile,
              "--quota-target-percent", str(settings.quota_target_percent)]
@@ -683,7 +698,11 @@ def classify_error(
             [("需要授权的范围", READONLY_SCOPE if mode == MODE_KEYLESS
               else SERVICE_ACCOUNT_SCOPE)],
         )
-    if has("invalid_grant", "token has been expired or revoked",
+    if has("mailbox or backup folder already in use"):
+        return ClassifiedError("busy", "邮箱或目录正在使用",
+                               "请等待其他任务结束后再启动。")
+    if has("no refresh token issued", "authentication token error",
+           "invalid_grant", "token has been expired or revoked",
            "refresherror", "invalid credentials", "credentials are invalid"):
         if mode == MODE_SERVICE_ACCOUNT:
             return ClassifiedError(
