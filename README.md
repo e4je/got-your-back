@@ -1,135 +1,88 @@
-GYB
-============================
-Got Your Back (GYB) is a command line tool for backing up your Gmail messages to your local computer. It uses Gmail's API over HTTPS.
+# GYB 邮件备份（fork 版）
 
-[![Build Status](https://travis-ci.org/jay0lee/got-your-back.svg?branch=master)](https://travis-ci.org/jay0lee/got-your-back)
-# Quick Start
-## Linux / MacOS
-Open a terminal and run:
-```
-bash <(curl -s -S -L https://gyb-shortn.jaylee.us/gyb-install)
-```
-this will download GYB, install it and start setup.
-## Windows
-Download the MSI Installer from the [GitHub Releases] page. Install the MSI and you'll be prompted to setup GYB.
+管理员批量导出 Google Workspace 组织邮箱的桌面工具：整箱导出、组织邮箱清单、批量并行、限速统计、断点续传，中文图形界面，单文件 exe 免安装。
 
-# Downloads
-You can download the current GYB release from the [GitHub Releases] page.
+本仓库是 [jay0lee/got-your-back](https://github.com/jay0lee/got-your-back)（Got Your Back，下称上游 GYB）的 fork。上游是成熟的 Gmail API 备份命令行工具；本 fork 在其核心之上增加了面向组织管理员的桌面界面与批量导出能力。命令行版保持可用。
 
-# Documentation
-The GYB documentation is hosted in the [GitHub Wiki]
+## 功能
 
-# Mailing List / Discussion group
-The GYB mailing list / discussion group is hosted on [Google Groups].  You can join the list and interact via email, or just post from the web itself.
+- **整箱导出**：导出某个邮箱的全部邮件——收件箱、已发送、草稿、垃圾邮件、回收站及全部标签（不含聊天记录），无搜索条件、无日期筛选。邮件以 `.eml` 文件保存到本地目录，附带本地索引库。
+- **组织邮箱清单**：通过 Admin SDK Directory API 拉取组织全部邮箱（邮箱、姓名、组织单位、停用/归档状态、创建时间、上次登录、管理员标记、别名），支持搜索、状态筛选、多选，可导出 CSV，可选逐个统计每个邮箱的邮件数。
+- **批量并行导出**：从组织清单勾选、CSV 导入或直接粘贴邮箱列表，多个邮箱并行导出（默认 8 个，上限 20 个）。导出前预检各邮箱邮件数并按量大优先排序；汇总显示总进度、速率与预计剩余时间；可暂停、继续、取消，已完成进度不丢失；失败邮箱自动退避重试，也可只重试失败项；完成后生成汇总报告 CSV。
+- **限速统计与主动限速**：按 Google 配额单位实时计数，界面显示当前速率、本分钟配额使用、距限速剩余、预计剩余时间；接近上限主动等待而不是撞限流，被限流时指数退避并显示倒计时。每个邮箱的配额独立计算，并行导出互不抢占。
+- **断点续传与失败重试**：暂停、崩溃、关窗口、断网或被限速中断后，重新打开即可从断点继续，已导出的邮件不重复下载；续传时校验文件完整性（SHA-256），缺失或损坏的自动补下。单封邮件临时失败自动重试；批量任务中单个邮箱失败不拖垮整批。导出前做磁盘空间预检，空间不足明确提示。
+- **三种授权模式**：
+  - **Workspace 无密钥只读（推荐）**：不下载、不保管服务账号密钥。操作者每次在系统浏览器登录授权，程序以只读权限（`gmail.readonly`）导出组织内任意邮箱。批量导出与组织清单使用此模式，一次登录全程共用，令牌过期时界面提示重新登录后自动继续。
+  - **Workspace 服务账号密钥**：传统的密钥文件 + 域名级委派方式。
+  - **个人 Gmail**：导出自己的个人邮箱，点授权在浏览器登录即可（打包时内置 OAuth 客户端的版本无需准备任何文件；也可导入自己的 `client_secrets.json`，属高级选项）。
+- **代理支持**：HTTP / SOCKS5 代理，可在设置页测试连接；代理密码仅本次运行有效、不保存。
+- **中文现代化界面**：邮件导出、组织邮箱、批量导出、账号与授权、设置、运行日志六个页面；权限不足时界面会说明缺什么、给出要填的值和控制台入口。
 
-# Author
-GYB is maintained by <a href="mailto:jay0lee@gmail.com">Jay Lee</a>. Please direct "how do I?" questions to [Google Groups].
+> 当前版本只做导出与统计，不提供邮件恢复/导入。
 
-[GitHub Releases]: https://github.com/jay0lee/got-your-back/releases
-[GitHub]: https://github.com/jay0lee/got-your-back/tree/master
-[GitHub Wiki]: https://github.com/jay0lee/got-your-back/wiki
-[Google Groups]: http://groups.google.com/group/got-your-back
+## 快速开始
 
-## HTTP proxies and keyless Gmail backups
+### 运行
 
-Install the updated requirements (or rebuild the executable). Older binaries
-without PySocks may connect directly during API discovery after OAuth succeeds.
-PowerShell example for a local HTTP proxy, using the port of your own proxy:
+Windows 单文件版 `GYB-Backup.exe` 双击即用，无需安装。配置与授权信息保存在 `%APPDATA%\GYB`，不保存任何密码、令牌或密钥内容。
 
-```powershell
-$env:HTTP_PROXY = $env:HTTPS_PROXY = "http://127.0.0.1:8080"
-$env:NO_PROXY = "localhost,127.0.0.1"
-```
+exe 未做代码签名，首次运行 Windows SmartScreen 可能弹出警告，确认来源后选择「仍要运行」。
 
-For a **new** Gmail-only project, run
-`python gyb.py --action create-project --keyless-project --email admin@example.com`.
-This skips private key download and organization IAM changes. For an existing
-service account, skip creation. Enable IAM, IAM Service Account Credentials,
-and Gmail APIs. Grant the interactive operator iam.serviceAccounts.signJwt
-on that service account only. This is a powerful permission. Use a dedicated
-service account and restrict who can sign as it. A Workspace super admin must
-authorize its numeric OAuth client ID for domain-wide delegation with only
-`https://www.googleapis.com/auth/gmail.readonly`.
+### 首次配置（管理员批量导出，一次性）
 
-```powershell
-$sa = "backup@example-project.iam.gserviceaccount.com"
-python gyb.py --action count --email user@example.com --impersonate-service-account $sa
-python gyb.py --action backup --email user@example.com --impersonate-service-account $sa --local-folder ./user-backup
-```
+先认清三个账号，不要混：
 
-Sign in as the authorized operator when prompted. This mode uses interactive
-Cloud OAuth for each invocation. Consent is requested so google-auth can
-renew the operator credential during a long export. The operator refresh
-token stays in process memory only. If consent expires or is revoked, sign
-in again and resume in the same folder. Only count and backup are supported.
-The original --service-account file-based workflow remains available.
+| 账号 | 作用 |
+|---|---|
+| 操作者账号 | 你平时登录 Google Cloud 控制台的账号。**程序点统计/导出时，浏览器授权就登这个账号。** |
+| 组织管理员账号 | Google Workspace 超级管理员，只在管理控制台开启域名级委派时使用；它本身也可以是被导出的邮箱之一。 |
+| 服务账号 | 程序借用的身份，不需要登录它；也不要把角色授给它自己。 |
 
-## 桌面 GUI（第一版）
+配置顺序：
 
-本 fork 新增 PySide6 桌面界面 `gyb_gui.py`，命令行版保持不变。第一版仅提供
-**整箱邮件导出与数量统计**，不提供恢复。
+1. 用操作者账号登录 Google Cloud 控制台，创建或选择一个项目，启用 **Gmail API**、**Admin SDK API**、**IAM API** 和 **IAM Service Account Credentials API**。
+2. 在该项目下创建一个专用服务账号（例如 `gyb-export`），**不要下载密钥**。记下它的邮箱地址和数字唯一 ID。
+3. 给操作者账号授予该服务账号的「**服务账号令牌创建者**」（Service Account Token Creator）角色——主体填操作者账号本人，不是服务账号自己。这是敏感权限，只授给可信的操作者，并使用专用服务账号。
+4. 用组织管理员账号登录 Google 管理控制台 → 安全性 → API 控件 → 全网域委派，新增一条：客户端 ID 填服务账号的数字唯一 ID，OAuth 范围填以下两个（逗号分隔）：
+   - `https://www.googleapis.com/auth/gmail.readonly`
+   - `https://www.googleapis.com/auth/admin.directory.user.readonly`
+5. 打开程序，「账号与授权」页选择「Workspace 无密钥只读」，填入服务账号邮箱；如需代理，先在「设置」页填好并测试连接。
+6. 先拿 2~3 个小邮箱实测：拉组织清单、统计数量、批量导出，中途关掉程序再打开验证续传。确认无误后再上全量。
+
+权限改动生效通常需要几分钟。授权时请确认浏览器登录的是操作者账号；登录错账号是 `signJwt` 权限被拒的常见原因。
+
+## 限速说明
+
+Google 对 Gmail API 按「配额单位」限速。2026-05-01 之后新建的项目口径如下（老项目更宽松，设置页可切换新项目/老项目/自定义）：
+
+| 项目 | 数值 |
+|---|---|
+| 每用户每分钟配额 | 6,000 单位 |
+| 列邮件 `messages.list` | 5 单位/页 |
+| 下载完整邮件 `messages.get`（raw） | 60 单位/封 |
+| 整箱导出理论上限 | 约 100 封/分钟/邮箱 |
+| 程序默认目标利用率 | 80%，即约 80 封/分钟/邮箱 |
+
+配额按被导出的邮箱分别计算，批量并行时每个邮箱各跑各的限速；总耗时主要取决于邮件封数与并行数。每日配额耗尽时界面会明确提示并保存进度，配额重置后继续导出即可。
+
+## 从源码运行
+
+需要 Python 3.10+。
 
 ```powershell
 pip install -r requirements.txt -r requirements-gui.txt
 python gyb_gui.py
 ```
 
-界面包含四个页面：
+命令行核心用法与上游一致，`python gyb.py --help` 查看；无密钥只读模式示例：
 
-- **邮件导出**：填邮箱和保存目录即可导出该邮箱**全部邮件**——含收件箱、
-  已发送、草稿、垃圾邮件、回收站及全部标签（不含聊天记录），无搜索条件、
-  无日期筛选。先统计数量，再开始导出，实时显示进度，可随时暂停（已下载
-  邮件保留，再次导出从断点继续、已导出的不重复下载）。
-- **限速统计与主动限速**：导出页有「Google 接口限速统计」卡，实时显示
-  当前速率（封/分钟）、本分钟配额使用（单位/上限与百分比，接近上限变色）、
-  距限速还剩多少单位/约多少封、预计剩余时间、本次累计消耗，限速等待时
-  显示倒计时。配额口径：2026-05-01 后新建项目（新项目）每用户每分钟
-  6,000 配额单位，`messages.list`=5/页、下载完整邮件
-  `messages.get format=raw`=60/封、metadata/minimal=20、附件=20、
-  标签/profile=1（整箱导出约 100 封/分钟上限）；老项目为每用户每分钟
-  15,000 单位、`messages.get`=5/封。设置页可切换新项目/老项目/自定义上限，
-  并调目标利用率（默认 80%）：程序在核心 API 层按方法成本计数、用滑动
-  窗口主动限速，接近上限先等待而不是撞 403；真被限流
-  （403 `userRateLimitExceeded`/`rateLimitExceeded`、429、5xx、网络错误）
-  会指数退避并显示倒计时。单封临时失败会在下一批前单独重试，遵守
-  Retry-After，最多尝试 10 次。每日配额耗尽（`dailyLimitExceeded`）无法靠等待恢复，
-  界面会明确提示并保存进度，配额重置后继续导出即可。命令行同样可用：
-  `--quota-profile {new,legacy,custom}`、`--quota-units-per-minute N`、
-  `--quota-target-percent N`，核心周期性输出 `GYB-STATUS {...}` 状态行。
-- **下载批次**：GUI 默认逐封下载。设置页「每批预估大小」大于零时，
-  先查询大小再分批（额外消耗配额），超过预算的单封邮件独立下载。
-  这是邮件大小估算，不是进程内存硬上限。CLI 默认每批最多 10 封，可指定
-  `--batch-size 1` 或 `--memory-limit 32`。批次会根据目标配额自动缩小并
-  分散发送。使用相同临时目录的本机进程会互斥访问同一邮箱或备份目标。
-  配额统计只覆盖本次运行，不汇总其他设备、其他客户端或重启前的请求。
-- **断点续传**：已导出邮件记录在保存目录的 `msg-db.sqlite` 中（核心增量
-  机制）。新邮件先写同目录临时文件，落盘后原子替换，提交数据库后更新进度。
-  续传时校验 SHA-256，缺失、为空或摘要不符的文件会重新下载。旧备份没有
-  摘要时仅检查文件存在且非空。界面另在保存目录维护
-  `.gyb-export-state.json`（邮箱、总数、已导出、跳过、本次下载、状态、
-  更新时间）。暂停、崩溃、关窗口或被限速中断后，重新打开界面或选同一
-  目录会提示「上次导出未完成：已完成 X / 共 Y」并提供「继续导出」，
-  只补未完成的邮件。完成时按总数与已导出+跳过对账，差额明确显示。
-  为省配额，界面导出默认跳过已导出邮件的标签刷新（新口径下刷新每封
-  还要 20 单位）；标签在邮件首次下载时已记录。
-- **账号与授权**：三种模式——个人 Gmail、Workspace
-  服务账号（密钥文件 + 域名级委派）、Workspace 无密钥只读（每次由操作者
-  浏览器登录）。打包时带了内置 OAuth 客户端的版本，个人模式**无需准备任何
-  文件**，点「前往 Google 授权」在系统浏览器登录即可；「账号与授权」页
-  高级选项可导入自己的 `client_secrets.json` 覆盖内置（用量与授权归自己的
-  Google 项目，清空即改回内置）。切换客户端后，旧客户端签发的授权会自动
-  失效（原凭证改名保留在配置目录），需重新授权。未带内置客户端的版本，
-  个人模式需先导入自己的客户端文件，界面会明确引导。Google 禁止在软件
-  内嵌网页中登录，授权统一在**系统默认浏览器**中完成，完成后自动返回窗口。
-  个人/操作者登录类权限不足或过期时，界面会提示并可一键重新授权；
-  域名级委派（DWD）与 `iam.serviceAccounts.signJwt` 权限必须由管理员在
-  Google 控制台授予，界面会说明缺失项、给出要填的值和控制台入口按钮。
-- **设置**：HTTP / SOCKS5 代理（可测试连接；代理密码仅本次运行有效、不保存），
-  Google 接口配额类型（新项目/老项目/自定义）与目标利用率，本地配置目录。界面设置保存在用户配置目录（Windows 为 `%APPDATA%\GYB`），
-  不保存任何密码、令牌或密钥内容；所选凭据文件会复制到该目录供核心程序读取。
-- **运行日志**：核心程序原始输出，可清空、导出。
+```powershell
+$sa = "gyb-export@example-project.iam.gserviceaccount.com"
+python gyb.py --action count --email user@example.com --impersonate-service-account $sa
+python gyb.py --action backup --email user@example.com --impersonate-service-account $sa --local-folder ./user-backup
+```
 
-打包 Windows exe（需在 Windows 上执行，单文件同时包含界面与导出核心）：
+打包 Windows 单文件 exe（需在 Windows 上执行）：
 
 ```powershell
 pip install -r requirements.txt -r requirements-gui.txt pyinstaller
@@ -137,11 +90,27 @@ pyinstaller gyb_gui.spec
 # 产物：dist\GYB-Backup.exe
 ```
 
-**内置 OAuth 客户端（可选）**：打包前把 Google Cloud 控制台下载的桌面应用
-类型客户端 JSON 改名为 `embedded_client_secrets.json` 放在源码目录
-（与 `gyb_gui.spec` 同级），再执行上面同样的打包命令，spec 会自动把它
-打进 exe，个人模式即可点授权登录、不用选文件；没有这个文件时打包照常，
-只是个人模式需用户导入自己的客户端。⚠️ 真实
-`embedded_client_secrets.json` **只放构建机，绝不提交到公开仓库**
-（已加入 `.gitignore`）：GitHub 密钥扫描可能吊销被提交的客户端密钥，
-仓库公开后任何人也能拿它冒充该应用。
+运行测试：
+
+```powershell
+python -m unittest discover -p "test_*.py"
+```
+
+**内置 OAuth 客户端（高级选项）**：打包前把 Google Cloud 控制台下载的桌面应用类型客户端 JSON 改名为 `embedded_client_secrets.json` 放在源码目录，spec 会自动打进 exe，个人 Gmail 模式即可点授权登录、不用选文件。真实文件**只放构建机，绝不提交到公开仓库**（已加入 `.gitignore`）：GitHub 密钥扫描可能吊销被提交的客户端密钥，仓库公开后任何人也能拿它冒充该应用。
+
+## 上游与致谢
+
+核心备份引擎来自 Jay Lee 维护的 [jay0lee/got-your-back](https://github.com/jay0lee/got-your-back)，上游文档见其 [Wiki](https://github.com/jay0lee/got-your-back/wiki)，使用问题可到上游 [Google Groups](http://groups.google.com/group/got-your-back) 讨论。本 fork 的界面、批量导出、组织清单、限速与续传增强为独立新增部分。
+
+## 许可
+
+本仓库包含两个许可，适用范围不同：
+
+- **上游 GYB 代码**（原始命令行工具及其衍生文件）采用 **Apache License 2.0**，全文见 [LICENSE](LICENSE)。
+- **本 fork 新增与修改的部分**（桌面 GUI、批量并行导出、组织邮箱清单、限速统计与断点续传增强、本文档等）采用 **MIT + NO CLAUDE License (MITNC-1.0)**，全文见 [LICENSE-MITNC.txt](LICENSE-MITNC.txt)。简言之：MIT 式的自由使用、复制、修改、分发与商用授权，但**不授予 Anthropic 及其 Claude 相关系统任何权利**，并保留对其文本与数据挖掘的明确拒绝（opt-out）；再分发与衍生作品须保留该排除条款。MITNC-1.0 官方文本与说明见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+
+分发本软件时，`LICENSE` 与 `LICENSE-MITNC.txt` 两个文件都要保留。整个仓库并非单一 MITNC 许可，上游代码的 Apache-2.0 条款继续有效。
+
+## 免责
+
+本软件按「现状」提供，不作任何担保。导出数据包含完整邮件内容，请自行妥善保管存储介质与访问权限；使用前请确认你对目标邮箱拥有合法的管理与导出授权。Google、Gmail、Google Workspace 为 Google LLC 的商标，本项目与其无隶属关系。
