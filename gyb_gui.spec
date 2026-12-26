@@ -7,9 +7,18 @@ Build on Windows (produces dist/GYB-Backup.exe):
 
 The GUI re-invokes itself with --gyb-core to run the backup core, so a
 single executable contains both the window and gyb.py.
+
+Built-in OAuth client (optional): if embedded_client_secrets.json exists
+next to this spec at build time, it is bundled as a data file and personal
+mode works by just clicking "authorize" (a user-picked client file still
+overrides it).  The real file lives only on the build machine: it is
+git-ignored and must never be committed to the public repo (GitHub secret
+scanning may revoke it).  Without the file the build behaves as before.
 """
+import os
 import re
 import sys
+from PyInstaller.utils.hooks import collect_data_files
 
 with open("gyb.py", encoding="utf-8") as f:
     version = re.search(r"^__version__ = ['\"]([^'\"]*)['\"]", f.read(), re.M).group(1)
@@ -22,12 +31,19 @@ version_info = version_info.replace("{VERSION}", version).replace(
 with open("version_info.txt", "w", encoding="utf-8") as f:
     f.write(version_info)
 
+datas = [("cacerts.pem", ".")]
+# Batch workers build isolated clients using only these two discovery docs.
+datas += collect_data_files("googleapiclient.discovery_cache", includes=[
+    "documents/admin.directory_v1.json", "documents/gmail.v1.json"])
+if os.path.isfile("embedded_client_secrets.json"):
+    datas.append(("embedded_client_secrets.json", "."))
+
 a = Analysis(
     ["gyb_gui.py"],
     pathex=[],
     binaries=[],
-    datas=[("cacerts.pem", ".")],
-    hiddenimports=["socks", "gyb", "gyb_gui_logic"],
+    datas=datas,
+    hiddenimports=["socks", "gyb", "gyb_gui_logic", "gyb_ui_theme", "gyb_batch_gui", "gyb_directory_gui", "PySide6.QtSvg"],
     hookspath=["tools/hooks"],
     hooksconfig={},
     runtime_hooks=[],

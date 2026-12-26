@@ -1,5 +1,8 @@
 """Headless tests for the GUI's pure logic (no display, no network)."""
 
+import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -263,6 +266,170 @@ class SettingsTests(unittest.TestCase):
         env = logic.proxy_env(s, "p@ss")
         self.assertEqual(env["HTTPS_PROXY"], "http://u:p%40ss@127.0.0.1:8080")
         self.assertEqual(logic.proxy_env(settings()), {})
+
+
+class EmbeddedClientTests(unittest.TestCase):
+    """Built-in OAuth client: resolution order, staging, switching."""
+
+    def write_client(self, folder, name, client_id):
+        path = Path(folder) / name
+        path.write_text(json.dumps({"installed": {
+            "client_id": client_id,
+            "client_secret": "fake-secret-for-tests",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }}), encoding="utf-8")
+        return path
+
+    def test_resolution_order_custom_over_embedded_over_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "embedded-id")
+            custom = self.write_client(tmp, "mine.json", "custom-id")
+            r = logic.resolve_client_secrets(str(custom), embedded)
+            self.assertEqual((r.source, r.client_id),
+                             (logic.CLIENT_SOURCE_CUSTOM, "custom-id"))
+            r = logic.resolve_client_secrets("", embedded)
+            self.assertEqual((r.source, r.client_id),
+                             (logic.CLIENT_SOURCE_EMBEDDED, "embedded-id"))
+            r = logic.resolve_client_secrets(
+                "", Path(tmp) / "absent.json", detect_embedded=False)
+            self.assertEqual(r.source, logic.CLIENT_SOURCE_NONE)
+            self.assertFalse(r.available)
+            self.assertEqual(r.error, "")
+
+    def test_broken_custom_does_not_fall_back_to_embedded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "embedded-id")
+            r = logic.resolve_client_secrets(
+                str(Path(tmp) / "missing.json"), embedded)
+            self.assertFalse(r.available)
+            self.assertIn("不存在", r.error)
+
+    def test_parse_rejects_bad_files_with_chinese_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = {
+                "not-json.json": "{oops",
+                "web.json": json.dumps({"web": {"client_id": "x",
+                                                 "client_secret": "y"}}),
+                "no-secret.json": json.dumps(
+                    {"installed": {"client_id": "x"}}),
+                "no-id.json": json.dumps(
+                    {"installed": {"client_secret": "y"}}),
+                "empty.json": json.dumps({"installed": {
+                    "client_id": " ", "client_secret": "y"}}),
+            }
+            for name, text in cases.items():
+                path = Path(tmp) / name
+                path.write_text(text, encoding="utf-8")
+                client_id, error = logic.parse_client_secrets(path)
+                self.assertEqual(client_id, "", name)
+                self.assertTrue(error, name)
+                self.assertNotIn("fake-secret", error)
+            _, error = logic.parse_client_secrets(Path(tmp) / "web.json")
+            self.assertIn("桌面应用", error)
+
+    def test_stage_embedded_copies_to_config_with_600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "embedded-id")
+            config = Path(tmp) / "config"
+            result = logic.stage_client_secrets("", config, embedded)
+            self.assertTrue(result.staged)
+            self.assertFalse(result.changed_client)
+            staged = config / "client_secrets.json"
+            self.assertEqual(staged.read_bytes(), embedded.read_bytes())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+            marker = json.loads(
+                (config / logic.CLIENT_SECRETS_SOURCE_FILENAME)
+                .read_text(encoding="utf-8"))
+            self.assertEqual(marker["source"], logic.CLIENT_SOURCE_EMBEDDED)
+            self.assertEqual(marker["client_id"], "embedded-id")
+            self.assertNotIn("fake-secret", json.dumps(marker))
+            # Second stage is a no-op and keeps the same copy.
+            again = logic.stage_client_secrets("", config, embedded)
+            self.assertTrue(again.staged)
+            self.assertFalse(again.changed_client)
+
+    def test_switching_client_invalidates_old_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "embedded-id")
+            custom = self.write_client(tmp, "mine.json", "custom-id")
+            config = Path(tmp) / "config"
+            logic.stage_client_secrets("", config, embedded)
+            cfg = config / "user@example.com.cfg"
+            cfg.write_text(json.dumps({
+                "client_id": "embedded-id", "refresh_token": "fake"}),
+                encoding="utf-8")
+            self.assertTrue(logic.credential_matches_client(
+                config, "user@example.com", "embedded-id"))
+            # Switch to the user's own client: staged copy updates and the
+            # authorization bound to the embedded client is invalidated.
+            result = logic.stage_client_secrets(str(custom), config, embedded)
+            self.assertTrue(result.changed_client)
+            self.assertEqual(result.invalidated_credentials, [cfg.name])
+            self.assertFalse(cfg.exists())
+            renamed = list(config.glob("*.cfg.invalid-*"))
+            self.assertEqual(len(renamed), 1)
+            staged_id, _ = logic.parse_client_secrets(
+                config / "client_secrets.json")
+            self.assertEqual(staged_id, "custom-id")
+            # Re-authorize under the custom client, then switch back by
+            # clearing the custom path: same invalidation in reverse.
+            cfg.write_text(json.dumps({
+                "client_id": "custom-id", "refresh_token": "fake"}),
+                encoding="utf-8")
+            result = logic.stage_client_secrets("", config, embedded)
+            self.assertTrue(result.changed_client)
+            self.assertEqual(result.invalidated_credentials, [cfg.name])
+            staged_id, _ = logic.parse_client_secrets(
+                config / "client_secrets.json")
+            self.assertEqual(staged_id, "embedded-id")
+
+    def test_same_client_switch_keeps_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "same-id")
+            custom = self.write_client(tmp, "mine.json", "same-id")
+            config = Path(tmp) / "config"
+            logic.stage_client_secrets("", config, embedded)
+            cfg = config / "user@example.com.cfg"
+            cfg.write_text(json.dumps({"client_id": "same-id"}),
+                           encoding="utf-8")
+            result = logic.stage_client_secrets(str(custom), config, embedded)
+            self.assertFalse(result.changed_client)
+            self.assertEqual(result.invalidated_credentials, [])
+            self.assertTrue(cfg.exists())
+
+    def test_validate_personal_with_and_without_embedded(self):
+        s = settings(mode=logic.MODE_PERSONAL, client_secrets_path="")
+        self.assertEqual(
+            logic.validate_settings(s, "backup", embedded_available=True),
+            [])
+        problems = logic.validate_settings(
+            s, "backup", embedded_available=False)
+        self.assertTrue(any("未内置" in p for p in problems))
+
+    def test_validate_bad_custom_file_reports_chinese_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{}", encoding="utf-8")
+            s = settings(mode=logic.MODE_PERSONAL,
+                         client_secrets_path=str(bad))
+            problems = logic.validate_settings(
+                s, "backup", embedded_available=True)
+            self.assertTrue(any("不可用" in p for p in problems))
+
+    def test_spec_bundles_embedded_only_when_present(self):
+        spec = (Path(__file__).parent / "gyb_gui.spec").read_text(
+            encoding="utf-8")
+        self.assertIn('os.path.isfile("embedded_client_secrets.json")', spec)
+        gitignore = (Path(__file__).parent / ".gitignore").read_text(
+            encoding="utf-8")
+        self.assertIn("embedded_client_secrets.json", gitignore)
 
 
 if __name__ == "__main__":

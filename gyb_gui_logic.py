@@ -8,6 +8,7 @@ stored by the settings helpers in this module.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,21 @@ QUOTA_COST_PER_MESSAGE = {QUOTA_PROFILE_NEW: 60, QUOTA_PROFILE_LEGACY: 5,
                           QUOTA_PROFILE_CUSTOM: 60}
 EXPORT_STATE_FILENAME = ".gyb-export-state.json"
 
+# OAuth client resolution for personal mode.  The shipped exe may carry a
+# built-in desktop OAuth client (embedded_client_secrets.json, added to the
+# PyInstaller datas at build time when present on the build machine; it is
+# git-ignored and must never be committed).  Resolution order:
+# user-picked file > built-in file > none.  Whichever wins is staged into
+# the config folder as client_secrets.json, which is where the core reads.
+EMBEDDED_CLIENT_SECRETS_FILENAME = "embedded_client_secrets.json"
+CLIENT_SECRETS_FILENAME = "client_secrets.json"
+# Sidecar recording which client the staged copy came from (source +
+# client_id + content hash only, never the secret itself).
+CLIENT_SECRETS_SOURCE_FILENAME = ".client-secrets-source.json"
+CLIENT_SOURCE_CUSTOM = "custom"
+CLIENT_SOURCE_EMBEDDED = "embedded"
+CLIENT_SOURCE_NONE = "none"
+
 
 def app_config_dir() -> Path:
     """Per-user config folder for GUI settings and staged core credentials."""
@@ -107,6 +123,8 @@ class GuiSettings:
     quota_profile: str = QUOTA_PROFILE_NEW
     quota_units_per_minute: int = 6000   # only used by custom profile
     quota_target_percent: int = 80       # proactive throttle target
+    batch_folder: str = ""
+    admin_email: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -162,18 +180,269 @@ def save_settings(settings: GuiSettings, config_dir: Path | None = None) -> Path
     return path
 
 
-def validate_settings(settings: GuiSettings, action: str) -> list[str]:
-    """Return Chinese validation problems; empty list means OK to run."""
+def resource_dir() -> Path:
+    """Folder holding bundled data files (PyInstaller onefile or source)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent
+
+
+def embedded_client_secrets_path(base_dir: Path | None = None) -> Path | None:
+    """Built-in OAuth client shipped with the exe, if this build has one."""
+    path = (base_dir or resource_dir()) / EMBEDDED_CLIENT_SECRETS_FILENAME
+    return path if path.is_file() else None
+
+
+def parse_client_secrets(path: Path) -> tuple[str, str]:
+    """Validate a desktop OAuth client JSON; return (client_id, error).
+
+    Exactly one of the two is non-empty.  Errors are Chinese and safe to
+    show in the UI; the secret value is never returned or logged.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError:
+        return "", "无法读取 OAuth 客户端文件，请确认文件存在且可读。"
+    except ValueError:
+        return "", "OAuth 客户端文件不是有效的 JSON，请重新下载桌面应用类型的客户端文件。"
+    if not isinstance(data, dict):
+        return "", "OAuth 客户端文件格式不正确，应为 Google 下载的桌面应用 JSON。"
+    installed = data.get("installed")
+    if not isinstance(installed, dict):
+        if isinstance(data.get("web"), dict):
+            return "", ("这是 Web 应用类型的 OAuth 客户端，本程序需要桌面应用类型。"
+                        "请在 Google Cloud 控制台新建「桌面应用」客户端并下载 JSON。")
+        return "", "OAuth 客户端文件缺少 installed 段，请使用 Google 下载的桌面应用 JSON。"
+    client_id = installed.get("client_id")
+    client_secret = installed.get("client_secret")
+    if not isinstance(client_id, str) or not client_id.strip():
+        return "", "OAuth 客户端文件缺少 client_id，请重新下载桌面应用 JSON。"
+    if not isinstance(client_secret, str) or not client_secret.strip():
+        return "", "OAuth 客户端文件缺少 client_secret，请重新下载桌面应用 JSON。"
+    return client_id.strip(), ""
+
+
+@dataclass
+class ClientSecretsResolution:
+    source: str = CLIENT_SOURCE_NONE  # custom | embedded | none
+    path: Path | None = None
+    client_id: str = ""
+    error: str = ""  # Chinese, UI-safe; set when a chosen/built-in file is bad
+
+    @property
+    def available(self) -> bool:
+        return self.source != CLIENT_SOURCE_NONE and not self.error
+
+
+def resolve_client_secrets(
+    custom_path: str = "",
+    embedded_path: Path | None = None,
+    *,
+    detect_embedded: bool = True,
+) -> ClientSecretsResolution:
+    """Pick the OAuth client: user-picked file > built-in > none.
+
+    A picked-but-broken file is an error, never a silent fallback to the
+    built-in client: silently switching projects would strand the saved
+    authorization and confuse quota accounting.
+    """
+    custom = (custom_path or "").strip()
+    if custom:
+        path = Path(custom)
+        if not path.is_file():
+            return ClientSecretsResolution(
+                CLIENT_SOURCE_CUSTOM, path, "",
+                "所选 OAuth 客户端文件不存在，请重新选择，或清空该项改用内置客户端。")
+        client_id, error = parse_client_secrets(path)
+        if error:
+            return ClientSecretsResolution(
+                CLIENT_SOURCE_CUSTOM, path, "",
+                "所选 OAuth 客户端文件不可用：" + error)
+        return ClientSecretsResolution(CLIENT_SOURCE_CUSTOM, path, client_id)
+    embedded = embedded_path
+    if embedded is None and detect_embedded:
+        embedded = embedded_client_secrets_path()
+    if embedded is not None and Path(embedded).is_file():
+        client_id, error = parse_client_secrets(Path(embedded))
+        if error:
+            return ClientSecretsResolution(
+                CLIENT_SOURCE_EMBEDDED, Path(embedded), "",
+                "内置 OAuth 客户端不可用：" + error
+                + "可在「账号与授权」页高级选项中导入自己的客户端文件。")
+        return ClientSecretsResolution(
+            CLIENT_SOURCE_EMBEDDED, Path(embedded), client_id)
+    return ClientSecretsResolution()
+
+
+@dataclass
+class ClientSecretsStageResult:
+    resolution: ClientSecretsResolution
+    staged: bool = False        # config-dir copy now matches the resolution
+    changed_client: bool = False  # staged client_id differs from previous
+    invalidated_credentials: list[str] = field(default_factory=list)
+
+
+def _read_client_source_marker(config_dir: Path) -> dict:
+    try:
+        data = json.loads(
+            (config_dir / CLIENT_SECRETS_SOURCE_FILENAME).read_text(
+                encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _credential_client_id(cfg_path: Path) -> str:
+    """client_id recorded in a saved {email}.cfg authorization, or ''."""
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, dict):
+        client_id = data.get("client_id")
+        if isinstance(client_id, str):
+            return client_id.strip()
+    return ""
+
+
+def credential_matches_client(
+    config_dir: Path, email: str, client_id: str,
+) -> bool | None:
+    """True/False if a saved authorization exists for email, else None."""
+    if not email or not client_id:
+        return None
+    cfg = Path(config_dir) / f"{email}.cfg"
+    if not cfg.is_file():
+        return None
+    saved = _credential_client_id(cfg)
+    if not saved:
+        return None
+    return saved == client_id
+
+
+def stage_client_secrets(
+    custom_path: str,
+    config_dir: Path,
+    embedded_path: Path | None = None,
+    *,
+    detect_embedded: bool = True,
+) -> ClientSecretsStageResult:
+    """Stage the resolved OAuth client into the config folder.
+
+    The core only reads ``<config>/client_secrets.json``, so the winning
+    file (user-picked or built-in) is copied there (mode 600) whenever it
+    differs from what is already staged.  If the client_id changes, saved
+    authorizations issued to the old client can never refresh against the
+    new one, so each mismatched ``*.cfg`` is renamed aside
+    (``*.cfg.invalid-<timestamp>``, kept for recovery) to force a clean
+    re-authorization instead of a confusing token error mid-export.
+    """
+    config_dir = Path(config_dir)
+    resolution = resolve_client_secrets(
+        custom_path, embedded_path, detect_embedded=detect_embedded)
+    result = ClientSecretsStageResult(resolution)
+    if not resolution.available or resolution.path is None:
+        return result
+    config_dir.mkdir(parents=True, exist_ok=True)
+    target = config_dir / CLIENT_SECRETS_FILENAME
+    source_bytes = resolution.path.read_bytes()
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    marker = _read_client_source_marker(config_dir)
+    previous_client_id = ""
+    if target.is_file():
+        previous_client_id, _ = parse_client_secrets(target)
+    if not previous_client_id:
+        previous_client_id = str(marker.get("client_id") or "")
+    result.changed_client = bool(
+        previous_client_id and previous_client_id != resolution.client_id)
+
+    up_to_date = (
+        target.is_file()
+        and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+        and marker.get("source") == resolution.source
+        and marker.get("client_id") == resolution.client_id
+    )
+    if not up_to_date:
+        tmp = config_dir / (CLIENT_SECRETS_FILENAME + ".tmp")
+        tmp.write_bytes(source_bytes)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        (config_dir / CLIENT_SECRETS_SOURCE_FILENAME).write_text(
+            json.dumps({"source": resolution.source,
+                        "client_id": resolution.client_id,
+                        "sha256": digest}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    result.staged = True
+
+    # Invalidate authorizations bound to a different client, whether the
+    # switch happened just now or the staged copy was already switched by
+    # an earlier run that never cleaned up.
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    for cfg in sorted(config_dir.glob("*.cfg")):
+        saved = _credential_client_id(cfg)
+        if saved and saved != resolution.client_id:
+            renamed = cfg.with_name(f"{cfg.name}.invalid-{stamp}")
+            try:
+                cfg.replace(renamed)
+            except OSError:
+                continue
+            result.invalidated_credentials.append(cfg.name)
+    if result.invalidated_credentials:
+        result.changed_client = True
+    return result
+
+
+def validate_settings(
+    settings: GuiSettings,
+    action: str,
+    embedded_available: bool | None = None,
+) -> list[str]:
+    """Return Chinese validation problems; empty list means OK to run.
+
+    ``embedded_available`` says whether this build carries a usable
+    built-in OAuth client; None auto-detects from the resource folder.
+    Personal mode needs a client only when neither a user-picked file nor
+    a built-in one exists.
+    """
     problems: list[str] = []
-    if (action == "backup" and settings.quota_profile == QUOTA_PROFILE_CUSTOM
+    if (action in ("backup", "batch") and settings.quota_profile == QUOTA_PROFILE_CUSTOM
             and settings.quota_units_per_minute * settings.quota_target_percent < 6000):
         problems.append("自定义上限乘以目标利用率后须至少为 60 单位，才能下载一封完整邮件。")
-    if not EMAIL_RE.match((settings.email or "").strip()):
+    if action not in ("batch", "directory") and not EMAIL_RE.match((settings.email or "").strip()):
         problems.append("请填写有效的邮箱地址。")
+    if action in ("batch", "directory") and settings.mode != MODE_KEYLESS:
+        return ["请在「账号与授权」选择 Workspace 无密钥只读模式。"]
+    if action == "batch" and not (settings.batch_folder or "").strip():
+        problems.append("请选择批量保存目录。")
     if action == "backup" and not (settings.local_folder or "").strip():
         problems.append("请选择保存目录。")
-    if settings.mode == MODE_PERSONAL and not settings.client_secrets_path:
-        problems.append("个人模式需要先在「账号与授权」页选择 client_secrets.json 文件。")
+    if settings.mode == MODE_PERSONAL:
+        if settings.client_secrets_path:
+            resolution = resolve_client_secrets(
+                settings.client_secrets_path, detect_embedded=False)
+            if resolution.error:
+                problems.append(resolution.error)
+        else:
+            embedded_error = ""
+            if embedded_available is None:
+                resolution = resolve_client_secrets("")
+                embedded_error = resolution.error
+                embedded_available = resolution.available
+            if embedded_error:
+                problems.append(embedded_error)
+            elif not embedded_available:
+                problems.append(
+                    "此版本未内置 OAuth 客户端，个人模式需要先在「账号与授权」页"
+                    "高级选项中选择自己的 client_secrets.json 文件"
+                    "（Google Cloud 控制台创建桌面应用类型 OAuth 客户端后下载）。")
     if settings.mode == MODE_SERVICE_ACCOUNT and not settings.service_account_path:
         problems.append("服务账号模式需要先在「账号与授权」页选择服务账号密钥 JSON 文件。")
     if settings.mode == MODE_KEYLESS and not SA_EMAIL_RE.match(
@@ -204,8 +473,9 @@ def build_core_args(
     if action not in ("count", "backup", "authorize", "check-service-account"):
         raise ValueError(f"unsupported GUI action: {action}")
     core_action = "count" if action == "authorize" else action
+    address = settings.email.strip()
     args = [
-        "--email", settings.email.strip(),
+        *(["--email=" + address] if address.startswith("-") else ["--email", address]),
         "--action", core_action,
         "--config-folder", str(config_dir),
     ]
@@ -730,7 +1000,8 @@ def classify_error(
             or exit_code == 14:
         return ClassifiedError(
             "missing_client_secrets", "缺少 OAuth 客户端文件",
-            "个人模式需要 client_secrets.json。请在「账号与授权」页选择该文件；"
+            "个人模式需要 OAuth 客户端。此版本未内置客户端时，请在"
+            "「账号与授权」页高级选项中选择自己的 client_secrets.json；"
             "如果还没有，需要先在 Google Cloud 控制台创建桌面应用类型的 "
             "OAuth 客户端并下载 JSON。",
             ["open_auth_page"],

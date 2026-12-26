@@ -76,3 +76,6 @@ privatekey.p12
 # GUI development
 .venv/
 gui-settings.json
+
+# Built-in OAuth client: build machine only, never commit
+embedded_client_secrets.json

@@ -1135,48 +1135,38 @@ def callGAPIpages(service, function, items='items',
  nextPageToken='nextPageToken', page_message=None, message_attribute=None,
  **kwargs):
   pageToken = None
+  seen_tokens = set()
   all_pages = list()
-  total_items = 0
   while True:
     this_page = callGAPI(service, function,
       pageToken=pageToken, **kwargs)
-    if not this_page:
-      this_page = {items: []}
-    try:
-      page_items = len(this_page[items])
-    except KeyError:
-      page_items = 0
-    total_items += page_items
+    # An empty repeated field may be omitted even on a non-final page.
+    # Never reconcile a partial listing against itself as a completed backup.
+    if not isinstance(this_page, dict) or not isinstance(this_page.get(items, []), list):
+      systemErrorExit(20, 'Invalid API list response. Resume to retry the listing.')
+    rows = this_page.get(items, [])
+    all_pages.extend(rows)
     if page_message:
-      show_message = page_message
-      try:
-        show_message = show_message.replace('%%num_items%%', str(page_items))
-      except (IndexError, KeyError):
-        show_message = show_message.replace('%%num_items%%', '0')
-      try:
-        show_message = show_message.replace('%%total_items%%',
-          str(total_items))
-      except (IndexError, KeyError):
-        show_message = show_message.replace('%%total_items%%', '0')
+      show_message = page_message.replace('%%num_items%%', str(len(rows)))
+      show_message = show_message.replace('%%total_items%%', str(len(all_pages)))
       if message_attribute:
         try:
           show_message = show_message.replace('%%first_item%%',
-            str(this_page[items][0][message_attribute]))
+            str(rows[0][message_attribute]))
           show_message = show_message.replace('%%last_item%%',
-            str(this_page[items][-1][message_attribute]))
+            str(rows[-1][message_attribute]))
         except (IndexError, KeyError):
           show_message = show_message.replace('%%first_item%%', '')
           show_message = show_message.replace('%%last_item%%', '')
       rewrite_line(show_message)
-    try:
-      all_pages += this_page[items]
-      pageToken = this_page[nextPageToken]
-      if pageToken == '':
-        return all_pages
-    except (IndexError, KeyError):
+    pageToken = this_page.get(nextPageToken)
+    if pageToken is None or pageToken == '':
       if page_message:
         sys.stderr.write('\n')
       return all_pages
+    if not isinstance(pageToken, str) or pageToken in seen_tokens:
+      systemErrorExit(20, 'Invalid or repeated API page token. Resume to retry the listing.')
+    seen_tokens.add(pageToken)
 
 VALIDEMAIL_PATTERN = re.compile(r'^[^@]+@[^@]+\.[^@]+$')
 
@@ -1268,9 +1258,28 @@ def _wait_for_http_client(d):
     d['code'] = authorization_response
     local_server.server_close()
 
+def _console_auth_available():
+    # Windowed (PyInstaller) builds and GUI-launched cores have no usable
+    # console: stdin is None or a pipe, and fd 0 may not exist at all.
+    # In that case only the localhost HTTP callback can deliver the code.
+    if os.environ.get('GYB_NO_CONSOLE_AUTH', '').lower() in ('1', 'true', 'yes'):
+        return False
+    stdin = getattr(sys, 'stdin', None)
+    if stdin is None:
+        return False
+    try:
+        return bool(stdin.isatty())
+    except Exception:
+        return False
+
 def _wait_for_user_input(d):
-    sys.stdin = open(0)
-    code = input(MESSAGE_CONSOLE_AUTHORIZATION_CODE)
+    try:
+        sys.stdin = open(0)
+        code = input(MESSAGE_CONSOLE_AUTHORIZATION_CODE)
+    except (OSError, EOFError, ValueError):
+        # No console to paste into; exit quietly. run_dual only starts
+        # this process when a console exists, so this is just a guard.
+        return
     d['code'] = code
 
 MESSAGE_CONSOLE_AUTHORIZATION_PROMPT = '''\nGo to the following link in your browser:
@@ -1306,10 +1315,13 @@ class ShortURLFlow(google_auth_oauthlib.flow.InstalledAppFlow):
         d = mgr.dict()
         d['trailing_slash'] = redirect_uri_trailing_slash
         d['open_browser'] = use_console_flow
+        console_auth = _console_auth_available()
         http_client = multiprocessing.Process(target=_wait_for_http_client,
                                               args=(d,))
-        user_input = multiprocessing.Process(target=_wait_for_user_input,
-                                             args=(d,))
+        user_input = None
+        if console_auth:
+            user_input = multiprocessing.Process(target=_wait_for_user_input,
+                                                 args=(d,))
         http_client.start()
         # we need to wait until web server starts on avail port
         # so we know redirect_uri to use
@@ -1318,19 +1330,24 @@ class ShortURLFlow(google_auth_oauthlib.flow.InstalledAppFlow):
         self.redirect_uri = d['redirect_uri']
         d['auth_url'], _ = self.authorization_url(**kwargs)
         print(MESSAGE_CONSOLE_AUTHORIZATION_PROMPT.format(url=d['auth_url']))
-        user_input.start()
+        if user_input is not None:
+            user_input.start()
         userInput = False
         while True:
             time.sleep(0.1)
             if not http_client.is_alive():
-                user_input.terminate()
+                if user_input is not None:
+                    user_input.terminate()
                 break
-            elif not user_input.is_alive():
+            elif user_input is not None and not user_input.is_alive():
                 userInput = True
                 http_client.terminate()
                 break
         while True:
-            code = d['code']
+            code = d.get('code')
+            if not code:
+                sys.exit('OAuth authorization did not complete: '
+                         'no authorization code was received.')
             if code.startswith('http'):
                 parsed_url = urlparse(code)
                 parsed_params = parse_qs(parsed_url.query)
@@ -1348,10 +1365,12 @@ class ShortURLFlow(google_auth_oauthlib.flow.InstalledAppFlow):
                     sys.exit('OAuth token exchange failed: ' + type(e).__name__)
                 print('OAuth exchange failed. Check the code and try again.')
                 _wait_for_user_input(d)
-        sys.stdout.write(MESSAGE_AUTHENTICATION_COMPLETE)
+        if getattr(sys, 'stdout', None) is not None:
+            sys.stdout.write(MESSAGE_AUTHENTICATION_COMPLETE)
         return self.credentials
 
-def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=None, consent=False):
+def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=None,
+                    consent=False, local_server=False):
     token_uri = 'https://oauth2.googleapis.com/token'
     if os.environ.get('GOOGLE_API_CLIENT_CERTIFICATE') and \
        os.environ.get('GOOGLE_API_CLIENT_PRIVATE_KEY'):
@@ -1364,7 +1383,8 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
         'token_uri': token_uri
         }
       }
-    flow = ShortURLFlow.from_client_config(client_config, scopes, autogenerate_code_verifier=True)
+    flow_class = google_auth_oauthlib.flow.InstalledAppFlow if local_server else ShortURLFlow
+    flow = flow_class.from_client_config(client_config, scopes, autogenerate_code_verifier=True)
     kwargs = {'access_type': access_type}
     if consent:
         kwargs['prompt'] = 'consent'
@@ -1372,10 +1392,17 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
         kwargs['login_hint'] = login_hint
     # Needs to be set so oauthlib doesn't puke when Google changes our scopes
     os.environ['OAUTHLIB_RELAX_TOKEN_SCOPE'] = 'true'
-    flow.run_dual(use_console_flow=True, **kwargs)
+    if local_server:
+        # A persistent batch process owns stdin/stdout for GUI commands.
+        # Use a private loopback callback, without a console or helper processes.
+        flow.run_local_server(host='127.0.0.1', port=0, timeout_seconds=300,
+                              authorization_prompt_message=None,
+                              success_message=MESSAGE_LOCAL_SERVER_SUCCESS, **kwargs)
+    else:
+        flow.run_dual(use_console_flow=True, **kwargs)
     return flow.credentials
 
-def getCloudCredentials(login_hint, renewable=False):
+def getCloudCredentials(login_hint, renewable=False, *, local_server=False):
   scope = 'https://www.googleapis.com/auth/cloud-platform'
   client_id = '297408095146-fug707qsjv4ikron0hugpevbrjhkmsk7.apps.googleusercontent.com'
   client_secret = 'qM3dP8f_4qedwzWQE1VR4zzU'
@@ -1384,7 +1411,7 @@ def getCloudCredentials(login_hint, renewable=False):
   # google-auth refreshes this source when renewing the delegated subject.
   # Never serialize the operator's cloud-platform token.
   source = _run_oauth_flow(client_id, client_secret, scope, 'offline',
-                           login_hint, consent=True)
+                           login_hint, consent=True, local_server=local_server)
   if not source.refresh_token:
     sys.exit('No refresh token issued. Reauthorize before starting the export.')
   return source
@@ -1818,28 +1845,31 @@ def ensure_checksums(conn):
                   uid TEXT PRIMARY KEY, sha256 TEXT NOT NULL)""")
 
 
-def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder):
+def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder, verified=None):
   row = sqlcur.execute("""SELECT message_filename FROM uids NATURAL JOIN messages
                           WHERE uid = ?""", (message_num,)).fetchone()
   if not row:
     return False
   path = os.path.join(backup_folder, row[0])
-  if not os.path.isfile(path) or not os.path.getsize(path):
+  size = os.path.getsize(path) if os.path.isfile(path) else 0
+  if not size:
     return False
   # Older databases have no digests. Do not manufacture a trusted digest
   # from an unverified legacy file or force a full historical redownload.
-  if not sqlcur.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                        "AND name='eml_checksums'").fetchone():
-    return True
-  expected = sqlcur.execute("SELECT sha256 FROM eml_checksums WHERE uid=?",
-                            (message_num,)).fetchone()
-  if not expected:
-    return True
-  digest = hashlib.sha256()
-  with open(path, 'rb') as source:
-    for chunk in iter(lambda: source.read(1024 * 1024), b''):
-      digest.update(chunk)
-  return digest.hexdigest() == expected[0]
+  if sqlcur.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='eml_checksums'").fetchone():
+    expected = sqlcur.execute("SELECT sha256 FROM eml_checksums WHERE uid=?",
+                              (message_num,)).fetchone()
+    if expected:
+      digest = hashlib.sha256()
+      with open(path, 'rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+          digest.update(chunk)
+      if digest.hexdigest() != expected[0]:
+        return False
+  if verified:
+    verified(size)
+  return True
 
 
 def write_eml(path, data):
@@ -1983,8 +2013,22 @@ def rewrite_line(mystring):
     print()
   print(mystring, end='\r')
 
+def _uninitialized_backup_db(sqlconn):
+  # A killed worker can leave an empty file. Before transactional schema
+  # creation, only the first CREATE TABLE could also survive by itself.
+  objects = sqlconn.execute(
+      "SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").fetchall()
+  return not objects or (
+      objects == [('table', 'settings')] and
+      [col[1] for col in sqlconn.execute('PRAGMA table_info(settings)')] == ['name', 'value'] and
+      not sqlconn.execute('SELECT 1 FROM settings LIMIT 1').fetchone())
+
+
 def initializeDB(sqlconn, email):
-  sqlconn.execute('''CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);''')
+  # sqlite3's legacy transaction mode starts transactions on DML, not DDL.
+  if not sqlconn.in_transaction:
+    sqlconn.execute('BEGIN')
+  sqlconn.execute('''CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT);''')
   sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
        ('email_address', email))
   sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
@@ -2204,6 +2248,7 @@ def backup_message(response):
                      ((number, label) for label in labels))
   sqlcur.execute('INSERT OR REPLACE INTO eml_checksums VALUES (?, ?)',
                  (uid, hashlib.sha256(raw).hexdigest()))
+  return len(raw)
 
 
 def read_batch(ids, kind, save, failed, progress):
@@ -2274,22 +2319,31 @@ def read_batch(ids, kind, save, failed, progress):
     pending = retry
 
 
-def download_messages(ids, kind, failed):
+def download_messages(ids, kind, failed, committed=None):
   limiter = get_quota_limiter()
   method = 'gmail.users.messages.get'
   if kind == 'refresh':
     method += '.metadata'
   cost = quota_cost(method, profile=limiter.profile)
   size = min(options.batch_size, limiter.target_limit // cost)
-  done = 0
+  done = pending_bytes = 0
+  def save(data):
+    nonlocal pending_bytes
+    if kind == 'backup':
+      pending_bytes += backup_message(data)
+    else:
+      refresh_message(data)
+
   def progress(count):
-    nonlocal done
+    nonlocal done, pending_bytes
     done += count
+    if committed:
+      committed(count, pending_bytes)
+    pending_bytes = 0
     verb = 'backed up' if kind == 'backup' else 'refreshed'
     rewrite_line('%s %s of %s messages' % (verb, done, len(ids)))
 
   budget = options.memory_limit * 1024 * 1024 if kind == 'backup' else 0
-  save = backup_message if kind == 'backup' else refresh_message
   for start in range(0, len(ids), size):
     chunk = ids[start:start + size]
     if not budget or len(chunk) == 1:
@@ -2533,7 +2587,7 @@ def export_lock(resource):
     yield
 
 
-def main(argv):
+def main(argv, *, backup_service=None, backup_progress=None):
   global options, _quota_limiter
   options = SetupOptionParser(argv)
   _quota_limiter = None
@@ -2549,7 +2603,7 @@ def main(argv):
     if options.action != 'backup':
       return run_action()
     try:
-      return run_action()
+      return run_action(backup_service, backup_progress)
     finally:
       # Closing rolls back only uncommitted rows. A later run can replace
       # an orphan EML left after an interruption between replace and commit.
@@ -2557,12 +2611,13 @@ def main(argv):
         sqlconn.close()
 
 
-def run_action():
+def run_action(backup_service=None, backup_progress=None):
   global gmail
   if options.debug:
     httplib2.debuglevel = 4
 
-  doGYBCheckForUpdates(debug=options.debug)
+  if backup_service is None:
+    doGYBCheckForUpdates(debug=options.debug)
   if options.version:
     print(getGYBVersion())
     print('Path: %s' % getProgPath())
@@ -2609,7 +2664,9 @@ def run_action():
   if options.extra_system_labels:
     global system_labels
     system_labels = system_labels + options.extra_system_labels
-  if not options.service_account:  # 3-Legged OAuth
+  if backup_service is not None:
+    gmail = backup_service
+  elif not options.service_account:  # 3-Legged OAuth
     getValidOauth2TxtCredentials()
     if not doesTokenMatchEmail():
       sys.exit(9)
@@ -2645,6 +2702,8 @@ def run_action():
       sqlconn = sqlite3.connect(sqldbfile,
         detect_types=sqlite3.PARSE_DECLTYPES)
       sqlcur = sqlconn.cursor()
+      if not newDB and options.action == 'backup':
+        newDB = _uninitialized_backup_db(sqlconn)
       if newDB:
         initializeDB(sqlconn, options.email)
       db_settings = get_db_settings(sqlcur)
@@ -2678,10 +2737,22 @@ def run_action():
     messages_to_refresh = []
     # A changing mailbox may return a UID on more than one page.
     messages_to_process = dict.fromkeys(m['id'] for m in messages_to_process)
+    exported = exported_bytes = 0
+    def verified(size):
+      nonlocal exported_bytes
+      exported_bytes += size
+
+    def committed(count, size, complete=False):
+      nonlocal exported, exported_bytes
+      exported += count
+      exported_bytes += size
+      if backup_progress:
+        backup_progress(len(messages_to_process), exported, exported_bytes, complete)
+
     print("GYB needs to examine %s messages" % len(messages_to_process))
     for message_num in messages_to_process:
       if not newDB and message_is_backed_up(message_num, sqlcur, sqlconn,
-        options.local_folder):
+        options.local_folder, verified):
         messages_to_refresh.append(message_num)
       else:
         messages_to_backup.append(message_num)
@@ -2691,7 +2762,8 @@ def run_action():
     print("GYB needs to backup %s messages" % backup_count)
     ensure_checksums(sqlconn)
     failed = set()
-    download_messages(messages_to_backup, 'backup', failed)
+    committed(len(messages_to_refresh), 0)
+    download_messages(messages_to_backup, 'backup', failed, committed)
     if not options.refresh:
       messages_to_refresh = []
     print("GYB needs to refresh %s messages" % len(messages_to_refresh))
@@ -2704,6 +2776,7 @@ def run_action():
       emit_status({"type": "incomplete", "failed": len(failed),
                    "total": len(messages_to_process)})
       sys.exit(20)
+    committed(0, 0, complete=True)
 
   # BACKUP-CHAT
   elif options.action == 'backup-chat':

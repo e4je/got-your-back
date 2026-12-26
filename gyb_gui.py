@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GYB desktop GUI (first version: whole-mailbox export + count only).
+"""GYB desktop GUI for single and batch mailbox exports.
 
 The GUI is a formal front-end around the existing gyb.py core: it assembles
 CLI arguments, runs the core as a subprocess, parses its output for progress
@@ -13,21 +13,20 @@ from __future__ import annotations
 import multiprocessing
 import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QComboBox,
+    QCheckBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -35,102 +34,43 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
-    QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSlider,
-    QScrollArea,
-    QSpinBox,
     QStackedWidget,
+    QStatusBar,
     QVBoxLayout,
     QWidget,
 )
 
 import gyb_gui_logic as logic
+import gyb_ui_theme as ui
+from gyb_batch_controller import BatchController
+from gyb_batch_gui import BatchPage
+from gyb_directory_gui import DirectoryPage
 from gyb_gui_logic import GuiSettings
+from gyb_ui_theme import QSS, card
 
-QSS = """
-* { font-family: "Microsoft YaHei UI", "Microsoft YaHei",
-    "Noto Sans CJK SC", "PingFang SC", sans-serif; font-size: 14px;
-    color: #1f2a37; }
-QMainWindow, QWidget#root { background: #f4f6f9; }
-QFrame#header { background: #ffffff; border-bottom: 1px solid #dde3ea; }
-QLabel#appTitle { font-size: 20px; font-weight: 700; color: #12263a; }
-QLabel#appSubtitle { font-size: 12px; color: #66788c; }
-QLabel#versionChip { background: #e8eef5; color: #33506e; border-radius: 9px;
-    padding: 2px 10px; font-size: 12px; }
-QLabel#authPill { border-radius: 11px; padding: 3px 12px; font-size: 12px;
-    background: #eef1f4; color: #5b6b7c; }
-QLabel#authPill[state="ok"] { background: #e3f2e7; color: #1e6b34; }
-QLabel#authPill[state="warn"] { background: #fdf0dc; color: #8a5a00; }
-QLabel#authPill[state="bad"] { background: #fbe4e4; color: #9c2323; }
-QFrame#sidebar { background: #16324f; }
-QPushButton#nav { background: transparent; color: #c7d5e4; border: none;
-    text-align: left; padding: 12px 20px; font-size: 15px; border-radius: 0; }
-QPushButton#nav:hover { background: #1d4066; color: #ffffff; }
-QPushButton#nav:checked { background: #20507f; color: #ffffff;
-    border-left: 4px solid #4da3ff; padding-left: 16px; }
-QLabel#sidebarFoot { color: #7e97ad; font-size: 11px; padding: 12px 20px; }
-QFrame.card { background: #ffffff; border: 1px solid #dde3ea;
-    border-radius: 10px; }
-QLabel.cardTitle { font-size: 16px; font-weight: 700; color: #12263a; }
-QLabel.hint { color: #66788c; font-size: 12px; }
-QLabel.fieldLabel { color: #3c4c5e; font-weight: 600; }
-QLineEdit, QComboBox { background: #ffffff;
-    border: 1px solid #c4cfdb; border-radius: 6px; padding: 7px 10px;
-    min-height: 20px; }
-QLineEdit:focus, QComboBox:focus { border-color: #2f6fb4; }
-QLineEdit:disabled, QComboBox:disabled {
-    background: #eef1f4; color: #8a99a9; }
-QPushButton { background: #ffffff; border: 1px solid #c4cfdb;
-    border-radius: 6px; padding: 8px 18px; }
-QPushButton:hover { border-color: #2f6fb4; color: #20507f; }
-QPushButton:disabled { color: #a5b3c2; border-color: #dde3ea; }
-QPushButton#primary { background: #20507f; border-color: #20507f;
-    color: #ffffff; font-weight: 700; }
-QPushButton#primary:hover { background: #2a639c; }
-QPushButton#primary:disabled { background: #9db8cf; border-color: #9db8cf; }
-QPushButton#danger { color: #9c2323; border-color: #e0b4b4; }
-QPushButton#danger:hover { background: #fbe4e4; }
-QProgressBar { background: #e8eef5; border: none; border-radius: 6px;
-    height: 14px; text-align: center; color: #33506e; font-size: 11px; }
-QProgressBar::chunk { background: #2f7fc4; border-radius: 6px; }
-QProgressBar#quotaBar::chunk { background: #2e9e4f; }
-QProgressBar#quotaBar[state="warn"]::chunk { background: #e0a100; }
-QProgressBar#quotaBar[state="bad"]::chunk { background: #c0392b; }
-QFrame#resumeBox { background: #fdf6e3; border: 1px solid #ecd9a0;
-    border-radius: 8px; }
-QLabel#quotaValue { font-size: 15px; font-weight: 700; color: #12263a; }
-QLabel.statValue { font-size: 22px; font-weight: 700; color: #12263a; }
-QLabel.statLabel { font-size: 12px; color: #66788c; }
-QPlainTextEdit#log { background: #10222f; color: #d5e4f0; border: none;
-    border-radius: 8px; font-family: "Cascadia Mono", "Consolas",
-    "Noto Sans Mono CJK SC", monospace; font-size: 12px; padding: 10px; }
-QRadioButton { spacing: 8px; padding: 4px 0; }
-QFrame#noteBox { background: #eef4fb; border: 1px solid #c9dcee;
-    border-radius: 8px; }
-QLabel#lamp { font-size: 16px; }
-"""
-
-
-def card(title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
-    frame = QFrame()
-    frame.setProperty("class", "card")
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(20, 16, 20, 16)
-    layout.setSpacing(12)
-    if title:
-        label = QLabel(title)
-        label.setProperty("class", "cardTitle")
-        layout.addWidget(label)
-    return frame, layout
+# Keep the tuple in stack order. The grouped sidebar uses these stable IDs,
+# including for navigation initiated by the batch controller and error dialogs.
+PAGES = (
+    ("邮件导出", "将 Gmail 邮件和标签增量备份到本地。", "mail"),
+    ("账号与授权", "配置 Google 账号的访问权限。", "shield"),
+    ("设置", "管理网络连接、接口配额和本地配置。", "settings"),
+    ("运行日志", "查看本次运行的任务记录和错误信息。", "terminal"),
+    ("组织邮箱", "查询、筛选和导出 Google Workspace 邮箱清单。", "users"),
+    ("批量导出", "管理邮箱名单，跟踪各邮箱的导出进度。", "layers"),
+)
+IDLE_PROGRESS = "尚未开始。填写邮箱地址并确认保存目录后即可导出。"
+NAV_GROUPS = (("导出", (0, 4, 5)), ("配置", (1, 2)), ("系统", (3,)))
 
 
 def field_row(label_text: str, widget: QWidget, extra: QWidget | None = None) -> QHBoxLayout:
     row = QHBoxLayout()
-    row.setSpacing(10)
-    label = QLabel(label_text)
-    label.setProperty("class", "fieldLabel")
-    label.setFixedWidth(110)
+    row.setSpacing(12)
+    label = ui.label(label_text, "fieldLabel")
+    label.setMinimumWidth(72)
+    label.setBuddy(widget)
     row.addWidget(label)
     row.addWidget(widget, 1)
     if extra is not None:
@@ -159,36 +99,46 @@ class MainWindow(QMainWindow):
         self._state_saved_at = 0.0
 
         self.setWindowTitle(f"{logic.APP_NAME} — {logic.APP_SUBTITLE}")
-        self.resize(1180, 900)
-        self.setMinimumSize(1020, 720)
+        self.resize(1280, 800)
+        self.setMinimumSize(1024, 700)
 
         root = QWidget()
         root.setObjectName("root")
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_header())
-
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        body.addWidget(self._build_sidebar())
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        shell.addWidget(self._build_sidebar())
+        content = QVBoxLayout()
+        content.setSpacing(0)
+        content.addWidget(self._build_header())
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_backup_page())
         self.stack.addWidget(self._build_auth_page())
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setWidget(self._build_settings_page())
-        self.stack.addWidget(settings_scroll)
+        self.stack.addWidget(self._build_settings_page())
         self.stack.addWidget(self._build_log_page())
-        body.addWidget(self.stack, 1)
-        root_layout.addLayout(body, 1)
+        self.directory_page = DirectoryPage()
+        self.batch_page = BatchPage()
+        self.stack.addWidget(self.directory_page)
+        self.stack.addWidget(self.batch_page)
+        self.batch_page.open_directory.connect(lambda: self._goto_page(4))
+        self.stack.currentChanged.connect(self._sync_navigation)
+        self.nav_group.idClicked.connect(self._goto_page)
+        self._sync_navigation(self.stack.currentIndex())
+        self.batch = BatchController(self)
+        content.addWidget(self.stack, 1)
+        self._status_bar = QStatusBar()
+        content.addWidget(self._status_bar)
+        shell.addLayout(content, 1)
         self.setCentralWidget(root)
         self.statusBar().showMessage("就绪")
 
         self._apply_settings_to_ui()
+        # Stage the resolved OAuth client (built-in on first use) so the
+        # config folder always matches what the core will read.
+        self._stage_credentials()
         self._refresh_auth_status()
         self._check_resume()
+        self.batch.inspect(self.batch_page.folder(), startup=True)
         self._update_quota_ui()
         self.tick_timer = QTimer(self)
         self.tick_timer.setInterval(1000)
@@ -198,289 +148,356 @@ class MainWindow(QMainWindow):
         self._log(f"配置目录：{self.config_dir}")
 
     # ------------------------------------------------------------- layout
+    def statusBar(self) -> QStatusBar:
+        """Keep task messages inside the workspace, beside the full-height rail."""
+        return self._status_bar
+
     def _build_header(self) -> QFrame:
         header = QFrame()
         header.setObjectName("header")
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setContentsMargins(24, 12, 24, 12)
+        layout.setSpacing(16)
         titles = QVBoxLayout()
-        titles.setSpacing(1)
-        title = QLabel(logic.APP_NAME)
-        title.setObjectName("appTitle")
-        subtitle = QLabel(logic.APP_SUBTITLE)
-        subtitle.setObjectName("appSubtitle")
-        titles.addWidget(title)
-        titles.addWidget(subtitle)
-        layout.addLayout(titles)
-        layout.addSpacing(14)
+        titles.setSpacing(0)
+        self.page_title = QLabel()
+        self.page_title.setObjectName("appTitle")
+        self.page_description = QLabel()
+        self.page_description.setObjectName("appSubtitle")
+        titles.addWidget(self.page_title)
+        titles.addWidget(self.page_description)
+        layout.addLayout(titles, 1)
+        self.auth_pill = QLabel("待检查")
+        self.auth_pill.setObjectName("authPill")
+        layout.addWidget(self.auth_pill, 0, Qt.AlignVCenter)
         chip = QLabel(f"核心 v{logic.CORE_VERSION}")
         chip.setObjectName("versionChip")
-        layout.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addStretch(1)
-        self.auth_pill = QLabel("授权状态：待检查")
-        self.auth_pill.setObjectName("authPill")
-        self.auth_pill.setProperty("state", "warn")
-        layout.addWidget(self.auth_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(chip)
         return header
 
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(224)
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(0, 16, 0, 0)
-        layout.setSpacing(2)
+        layout.setContentsMargins(12, 20, 12, 24)
+        layout.setSpacing(4)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(8, 0, 8, 16)
+        brand.setSpacing(12)
+        logo = ui.icon_label("brand", ui.SURFACE, 26)
+        logo.setObjectName("logo")
+        logo.setFixedSize(40, 40)
+        brand.addWidget(logo)
+        product = QVBoxLayout()
+        product.setSpacing(0)
+        name = QLabel(logic.APP_NAME)
+        name.setObjectName("brandName")
+        subtitle = QLabel("Got Your Back")
+        subtitle.setObjectName("brandSubtitle")
+        product.addWidget(name)
+        product.addWidget(subtitle)
+        brand.addLayout(product, 1)
+        layout.addLayout(brand)
+        layout.addWidget(ui.rule(sidebar=True))
+
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
-        for index, text in enumerate(["邮件导出", "账号与授权", "设置", "运行日志"]):
-            button = QPushButton(text)
-            button.setObjectName("nav")
-            button.setCheckable(True)
-            button.clicked.connect(lambda _=False, i=index: self.stack.setCurrentIndex(i))
-            self.nav_group.addButton(button, index)
-            layout.addWidget(button)
-            if index == 0:
-                button.setChecked(True)
+        for group, indices in NAV_GROUPS:
+            layout.addWidget(ui.label(group, "navGroup"))
+            for index in indices:
+                text, _, glyph = PAGES[index]
+                button = ui.button(text, "nav")
+                button.setCheckable(True)
+                button.setIcon(ui.nav_icon(glyph))
+                button.setIconSize(QSize(28, 20))
+                self.nav_group.addButton(button, index)
+                layout.addWidget(button)
         layout.addStretch(1)
-        foot = QLabel("第一版仅提供整箱导出与统计\n恢复功能将在后续版本提供")
+        layout.addWidget(ui.rule(sidebar=True))
+        footer = QVBoxLayout()
+        footer.setContentsMargins(12, 12, 12, 0)
+        footer.setSpacing(6)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        line.addWidget(ui.icon_label("disk", "#A6BDD3", 16))
+        line.addWidget(ui.label("本地增量备份", "footTitle"), 1)
+        footer.addLayout(line)
+        foot = QLabel(f"中断后可继续导出\nGYB  v{logic.CORE_VERSION}")
         foot.setObjectName("sidebarFoot")
-        layout.addWidget(foot)
+        footer.addWidget(foot)
+        layout.addLayout(footer)
         return sidebar
+
+    def _sync_navigation(self, index: int) -> None:
+        title, description, _ = PAGES[index]
+        self.page_title.setText(title)
+        self.page_description.setText(description)
+        active = self.nav_group.button(index)
+        active.setChecked(True)
+        if self.focusWidget() in self.nav_group.buttons():
+            active.setFocus()
 
     def _page(self) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(16)
-        return page, layout
+        return page, ui.page_layout(page)
 
     def _build_backup_page(self) -> QWidget:
         page, layout = self._page()
-        # Unfinished-export banner (hidden unless a saved state is found)
-        self.resume_box = QFrame()
-        self.resume_box.setObjectName("resumeBox")
-        resume_layout = QHBoxLayout(self.resume_box)
-        resume_layout.setContentsMargins(16, 12, 16, 12)
-        self.resume_label = QLabel("")
-        self.resume_label.setWordWrap(True)
-        resume_layout.addWidget(self.resume_label, 1)
-        self.resume_button = QPushButton("继续导出")
-        self.resume_button.setObjectName("primary")
-        self.resume_button.clicked.connect(lambda: self._start("backup"))
-        resume_layout.addWidget(self.resume_button)
-        self.resume_box.setVisible(False)
+        self.count_button = ui.button("统计数量", icon="chart")
+        self.count_button.clicked.connect(lambda: self._start("count"))
+        self.backup_button = ui.button("开始导出", "primary", "download")
+        self.backup_button.clicked.connect(lambda: self._start("backup"))
+        self.stop_button = ui.button("暂停（可续传）", "danger", "pause")
+        self.stop_button.setEnabled(False)
+        self.stop_button.hide()
+        self.stop_button.clicked.connect(self._stop)
+        layout.addLayout(ui.page_heading(
+            "单邮箱任务", "首次导出前，可先统计邮箱中的邮件总数。",
+            self.count_button, self.stop_button, self.backup_button))
+
+        self.resume_box = ui.Banner("resumeBox", "warn")
+        self.resume_label = self.resume_box.message
+        self.resume_button = ui.button("继续导出", "primary", "play")
+        # Leaving an edited field can dismiss this banner between mouse-down
+        # and the click. A dismissed prompt must not start a different task.
+        self.resume_button.clicked.connect(
+            lambda: not self.resume_box.isHidden() and self._start("backup"))
+        self.resume_box.row.addWidget(self.resume_button)
+        self.resume_box.hide()
         layout.addWidget(self.resume_box)
 
-        task_card, task = card("导出任务")
-
+        task_card, task = card()
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(ui.icon_label("mail"))
+        header.addWidget(ui.label("导出配置", "cardTitle"), 1)
+        self.open_folder_button = ui.button("打开保存目录", "ghost", "folder")
+        self.open_folder_button.clicked.connect(self._open_backup_folder)
+        header.addWidget(self.open_folder_button)
+        task.addLayout(header)
         self.email_edit = QLineEdit()
-        self.email_edit.setPlaceholderText("例如 user@example.com")
-        task.addLayout(field_row("邮箱地址", self.email_edit))
-
+        self.email_edit.setPlaceholderText("user@example.com")
         self.folder_edit = QLineEdit()
         self.folder_edit.setPlaceholderText("导出文件保存目录")
-        browse = QPushButton("选择目录")
-        browse.clicked.connect(self._choose_folder)
-        task.addLayout(field_row("保存目录", self.folder_edit, browse))
         self.email_edit.editingFinished.connect(self._check_resume)
         self.folder_edit.editingFinished.connect(self._check_resume)
+        browse = ui.button("选择目录")
+        browse.clicked.connect(self._choose_folder)
+        for title, field in (("邮箱地址", self.email_edit), ("保存目录", self.folder_edit)):
+            group = QVBoxLayout()
+            group.setSpacing(6)
+            label = ui.label(title, "fieldLabel")
+            label.setBuddy(field)
+            group.addWidget(label)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(field, 1)
+            if field is self.folder_edit:
+                row.addWidget(browse)
+            group.addLayout(row)
+            task.addLayout(group)
+        task.addWidget(ui.WrappedLabel(
+            "导出全部邮件和标签，包括草稿、垃圾邮件和回收站，不含聊天记录。"))
 
-        scope_note = QLabel(
-            "导出范围：该邮箱全部邮件，含收件箱、已发送、草稿、垃圾邮件、"
-            "回收站及全部标签（不含聊天记录）。")
-        scope_note.setProperty("class", "hint")
-        scope_note.setWordWrap(True)
-        task.addWidget(scope_note)
-
-        buttons = QHBoxLayout()
-        buttons.setSpacing(10)
-        self.count_button = QPushButton("统计数量")
-        self.count_button.clicked.connect(lambda: self._start("count"))
-        self.backup_button = QPushButton("开始导出")
-        self.backup_button.setObjectName("primary")
-        self.backup_button.clicked.connect(lambda: self._start("backup"))
-        self.stop_button = QPushButton("暂停（可续传）")
-        self.stop_button.setObjectName("danger")
-        self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self._stop)
-        self.open_folder_button = QPushButton("打开保存目录")
-        self.open_folder_button.clicked.connect(self._open_backup_folder)
-        buttons.addWidget(self.count_button)
-        buttons.addWidget(self.backup_button)
-        buttons.addWidget(self.stop_button)
-        buttons.addStretch(1)
-        buttons.addWidget(self.open_folder_button)
-        task.addLayout(buttons)
-        layout.addWidget(task_card)
-
-        progress_card, progress_layout = card("执行进度")
-        self.progress_status = QLabel("尚未开始。建议先「统计数量」确认邮箱邮件总数，再开始导出。")
-        progress_layout.addWidget(self.progress_status)
+        progress_card, progress = card()
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(ui.icon_label("activity"))
+        head.addWidget(ui.label("执行进度", "cardTitle"), 1)
+        percent = QLabel("0%")
+        percent.setObjectName("percent")
+        head.addWidget(percent)
+        progress.addLayout(head)
         self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
+        self.progress_bar.setAccessibleName("邮件导出进度")
         self.progress_bar.setTextVisible(False)
-        progress_layout.addWidget(self.progress_bar)
-        stats = QHBoxLayout()
+        self.progress_bar.valueChanged.connect(lambda value: percent.setText(f"{value}%"))
+        self.progress_bar.setValue(0)
+        progress.addWidget(self.progress_bar)
+        self.progress_status = ui.WrappedLabel(IDLE_PROGRESS)
+        progress.addWidget(self.progress_status)
+        progress.addWidget(ui.rule())
+        stats = QGridLayout()
+        stats.setHorizontalSpacing(16)
+        stats.setVerticalSpacing(12)
         self.stat_values: dict[str, QLabel] = {}
-        for key, label_text in [("total", "邮件总数"), ("already", "已导出（跳过）"),
-                                ("backed", "本次已下载"), ("refresh", "标签已刷新")]:
-            box = QVBoxLayout()
-            value = QLabel("—")
-            value.setProperty("class", "statValue")
-            label = QLabel(label_text)
-            label.setProperty("class", "statLabel")
-            box.addWidget(value)
-            box.addWidget(label)
-            stats.addLayout(box, 1)
-            self.stat_values[key] = value
-        progress_layout.addLayout(stats)
-        layout.addWidget(progress_card)
+        self.stat_totals = {}
+        for i, (key, title) in enumerate((
+                ("total", "邮件总数"), ("already", "已导出（跳过）"),
+                ("backed", "本次下载"), ("refresh", "标签刷新"))):
+            group = QVBoxLayout()
+            group.setSpacing(2)
+            caption = QHBoxLayout()
+            caption.setSpacing(4)
+            caption.addWidget(ui.label(title, "statLabel"))
+            if key in ("backed", "refresh"):
+                self.stat_totals[key] = ui.label("", "hint")
+                caption.addWidget(self.stat_totals[key])
+            caption.addStretch()
+            group.addLayout(caption)
+            self.stat_values[key] = ui.label("—", "progressValue")
+            group.addWidget(self.stat_values[key])
+            stats.addLayout(group, i // 2, i % 2)
+            stats.setColumnStretch(i % 2, 1)
+        progress.addLayout(stats, 1)
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        columns.addWidget(task_card, 1)
+        columns.addWidget(progress_card, 1)
+        layout.addLayout(columns)
 
-        quota_card, quota_layout = card("Google 接口限速统计")
-        quota_head = QHBoxLayout()
-        self.quota_used_label = QLabel("本分钟配额：—")
+        quota_card, quota = card()
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
+        heading.addWidget(ui.icon_label("gauge"))
+        heading.addWidget(ui.label("Google 接口限速统计", "cardTitle"), 1)
+        self.quota_used_label = QLabel()
         self.quota_used_label.setObjectName("quotaValue")
-        quota_head.addWidget(self.quota_used_label)
-        quota_head.addStretch(1)
-        self.quota_wait_label = QLabel("")
-        self.quota_wait_label.setStyleSheet("color: #8a5a00; font-weight: 700;")
-        quota_head.addWidget(self.quota_wait_label)
-        quota_layout.addLayout(quota_head)
+        heading.addWidget(self.quota_used_label)
+        quota.addLayout(heading)
         self.quota_bar = QProgressBar()
+        self.quota_bar.setAccessibleName("本分钟配额使用率")
         self.quota_bar.setObjectName("quotaBar")
-        self.quota_bar.setRange(0, 100)
+        self.quota_bar.setTextVisible(False)
         self.quota_bar.setValue(0)
-        self.quota_bar.setTextVisible(True)
-        self.quota_bar.setFormat("%p%")
-        quota_layout.addWidget(self.quota_bar)
-        quota_stats = QHBoxLayout()
+        quota.addWidget(self.quota_bar)
+        self.quota_wait_label = QLabel()
+        self.quota_wait_label.setObjectName("wait")
+        self.quota_wait_label.hide()
+        quota.addWidget(self.quota_wait_label)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(12)
         self.quota_values: dict[str, QLabel] = {}
-        for key, label_text in [("rate", "当前速率"), ("remaining", "距限速还剩"),
-                                ("eta", "预计剩余时间"), ("cumulative", "本次累计消耗")]:
-            box = QVBoxLayout()
-            value = QLabel("—")
-            value.setProperty("class", "statValue")
-            value.setStyleSheet("font-size: 17px;")
-            label = QLabel(label_text)
-            label.setProperty("class", "statLabel")
-            box.addWidget(value)
-            box.addWidget(label)
-            quota_stats.addLayout(box, 1)
+        self.quota_details = {}
+        for key, title, glyph, unit in (
+                ("rate", "当前速率", "activity", "封 / 分钟"),
+                ("remaining", "本分钟剩余配额", "gauge", "单位"),
+                ("eta", "预计剩余时间", "clock", "根据当前速率估算"),
+                ("cumulative", "本次累计消耗", "chart", "单位")):
+            frame, value = ui.metric(title, glyph)
+            frame.setProperty("class", "inset")
             self.quota_values[key] = value
-        quota_layout.addLayout(quota_stats)
-        quota_layout.addWidget(self._hint(
-            "程序会主动把速率控制在目标利用率以内，接近上限自动等待，"
-            "被限流时自动退避重试；暂停或中断后点「继续导出」只补未完成的邮件。"))
+            detail = ui.label(unit, "hint")
+            self.quota_details[key] = detail
+            frame.layout().addWidget(detail)
+            metrics.addWidget(frame, 1)
+        quota.addLayout(metrics)
+        quota.addWidget(ui.WrappedLabel(
+            "接近目标上限时会自动等待。遇到 Google 限流，程序会稍后重试。"))
         layout.addWidget(quota_card)
         layout.addStretch(1)
         return page
 
     def _build_auth_page(self) -> QWidget:
         page, layout = self._page()
-        mode_card, mode_layout = card("授权方式")
+        self.authorize_button = ui.button("前往 Google 授权", "primary", "shield")
+        self.authorize_button.clicked.connect(self._authorize)
+        self.reauthorize_button = ui.button("重新授权", icon="refresh")
+        self.reauthorize_button.clicked.connect(self._reauthorize)
+        layout.addLayout(ui.page_heading(
+            "邮箱访问权限", "检查单邮箱授权前，请在「邮件导出」中填写目标邮箱。",
+            self.reauthorize_button, self.authorize_button))
+
+        mode_card, mode_layout = card("授权方式", "users")
         self.mode_group = QButtonGroup(self)
         self.mode_radios: dict[str, QRadioButton] = {}
-        descriptions = {
-            logic.MODE_PERSONAL: "个人 Gmail：使用 OAuth 客户端文件，在系统浏览器中登录授权，"
-                                 "授权后可重复导出。",
-            logic.MODE_SERVICE_ACCOUNT: "Workspace 管理员模式：服务账号密钥文件 + 域名级委派，"
-                                        "可导出域内任意邮箱，无需逐个登录。",
-            logic.MODE_KEYLESS: "Workspace 无密钥模式：不下载服务账号密钥，每次导出时由操作者"
-                                "在系统浏览器登录，只读权限。",
-        }
+        choices = QHBoxLayout()
+        choices.setSpacing(12)
         for mode in logic.MODES:
             radio = QRadioButton(logic.MODE_LABELS[mode])
+            radio.setCursor(Qt.PointingHandCursor)
             radio.toggled.connect(lambda checked, m=mode: checked and self._on_mode_changed(m))
             self.mode_group.addButton(radio)
             self.mode_radios[mode] = radio
-            mode_layout.addWidget(radio)
-            hint = QLabel(descriptions[mode])
-            hint.setProperty("class", "hint")
-            hint.setWordWrap(True)
-            hint.setContentsMargins(26, 0, 0, 4)
-            mode_layout.addWidget(hint)
+            choices.addWidget(radio, 1)
+        mode_layout.addLayout(choices)
+        mode_layout.addWidget(ui.WrappedLabel("组织邮箱查询和批量导出请使用 Workspace 无密钥只读模式。"))
         layout.addWidget(mode_card)
 
-        config_card, config_layout = card("授权配置")
+        config_card, config = card("授权配置", "shield")
         self.auth_stack = QStackedWidget()
-
         personal = QWidget()
         personal_layout = QVBoxLayout(personal)
         personal_layout.setContentsMargins(0, 0, 0, 0)
+        personal_layout.setSpacing(12)
+        self.client_resolution = logic.resolve_client_secrets("")
+        if self.client_resolution.available:
+            hint = "已内置 OAuth 客户端，可直接登录 Google。高级选项中指定的文件会覆盖内置客户端。"
+        elif self.client_resolution.error:
+            hint = self.client_resolution.error
+        else:
+            hint = ("此版本未内置 OAuth 客户端。请在 Google Cloud 控制台创建桌面应用客户端，"
+                    "下载 JSON 文件后在下方选择。")
+        self.client_hint_label = ui.WrappedLabel(hint)
+        personal_layout.addWidget(self.client_hint_label)
+        personal_layout.addWidget(ui.label("高级选项", "fieldLabel"))
         self.client_secrets_edit = QLineEdit()
         self.client_secrets_edit.setPlaceholderText("client_secrets.json 文件路径")
-        pick_cs = QPushButton("选择文件")
+        pick_cs = ui.button("选择文件", icon="folder")
         pick_cs.clicked.connect(lambda: self._choose_credential_file("client_secrets"))
-        personal_layout.addLayout(field_row("OAuth 客户端", self.client_secrets_edit, pick_cs))
-        personal_layout.addWidget(self._hint(
-            "文件会被复制到本机配置目录供核心程序读取，不会上传到任何服务器。"))
+        client_row = field_row("客户端文件", self.client_secrets_edit, pick_cs)
+        clear_cs = ui.button("改用内置" if self.client_resolution.available else "清空", "ghost")
+        clear_cs.clicked.connect(self._clear_client_secrets)
+        client_row.addWidget(clear_cs)
+        personal_layout.addLayout(client_row)
+        personal_layout.addWidget(ui.WrappedLabel(
+            "客户端文件仅复制到本机配置目录。切换客户端会使原授权失效，需要重新授权。"))
 
         service = QWidget()
         service_layout = QVBoxLayout(service)
         service_layout.setContentsMargins(0, 0, 0, 0)
+        service_layout.setSpacing(12)
+        service_layout.addWidget(ui.WrappedLabel(
+            "使用已配置域名级委派的服务账号导出域内邮箱，无需为每个邮箱单独登录。"))
         self.sa_file_edit = QLineEdit()
-        self.sa_file_edit.setPlaceholderText("服务账号密钥 JSON（oauth2service.json）")
-        pick_sa = QPushButton("选择文件")
+        self.sa_file_edit.setPlaceholderText("服务账号密钥文件（oauth2service.json）")
+        pick_sa = ui.button("选择文件", icon="folder")
         pick_sa.clicked.connect(lambda: self._choose_credential_file("service_account"))
         service_layout.addLayout(field_row("密钥文件", self.sa_file_edit, pick_sa))
-        self.sa_info_label = self._hint("")
+        self.sa_info_label = ui.WrappedLabel("")
         service_layout.addWidget(self.sa_info_label)
 
         keyless = QWidget()
         keyless_layout = QVBoxLayout(keyless)
         keyless_layout.setContentsMargins(0, 0, 0, 0)
+        keyless_layout.setSpacing(12)
+        keyless_layout.addWidget(ui.WrappedLabel(
+            "可在「组织邮箱」或「批量导出」中直接登录，两项任务共用授权，无需下载密钥。"))
         self.impersonate_edit = QLineEdit()
         self.impersonate_edit.setPlaceholderText("backup@项目ID.iam.gserviceaccount.com")
         keyless_layout.addLayout(field_row("服务账号", self.impersonate_edit))
-        keyless_layout.addWidget(self._hint(
-            "操作者需被授予该服务账号的 iam.serviceAccounts.signJwt 权限，"
-            "且超级管理员已为其授权域名级委派（只读范围）。"))
+        keyless_layout.addWidget(ui.WrappedLabel(
+            "超级管理员需为该服务账号配置只读的域名级委派，并授予操作者 iam.serviceAccounts.signJwt 权限。"))
 
         for widget in (personal, service, keyless):
             self.auth_stack.addWidget(widget)
-        config_layout.addWidget(self.auth_stack)
-
-        status_row = QHBoxLayout()
-        self.lamp = QLabel("●")
+        config.addWidget(self.auth_stack)
+        self.auth_banner = ui.Banner("authStatus", "warn")
+        self.auth_status_label = self.auth_banner.message
+        self.lamp = self.auth_banner.symbol
         self.lamp.setObjectName("lamp")
-        self.lamp.setStyleSheet("color: #d99a16;")
-        self.auth_status_label = QLabel("授权状态：待检查")
-        status_row.addWidget(self.lamp)
-        status_row.addWidget(self.auth_status_label, 1)
-        config_layout.addLayout(status_row)
-
-        buttons = QHBoxLayout()
-        self.authorize_button = QPushButton("前往 Google 授权")
-        self.authorize_button.setObjectName("primary")
-        self.authorize_button.clicked.connect(self._authorize)
-        self.reauthorize_button = QPushButton("重新授权")
-        self.reauthorize_button.clicked.connect(self._reauthorize)
-        buttons.addWidget(self.authorize_button)
-        buttons.addWidget(self.reauthorize_button)
-        buttons.addStretch(1)
-        config_layout.addLayout(buttons)
+        config.addWidget(self.auth_banner)
         layout.addWidget(config_card)
 
-        note = QFrame()
-        note.setObjectName("noteBox")
-        note_layout = QVBoxLayout(note)
-        note_layout.setContentsMargins(16, 12, 16, 12)
-        note_label = QLabel(
-            "说明：Google 禁止在软件内嵌网页中登录，授权会在系统默认浏览器中完成，"
-            "完成后自动返回本窗口。个人/操作者登录类权限不足时可在此重新授权；"
-            "域名级委派与 signJwt 权限必须由管理员在 Google 控制台授予，"
-            "界面会明确提示缺失项并提供控制台入口。")
-        note_label.setWordWrap(True)
-        note_layout.addWidget(note_label)
+        note = ui.Banner(
+            "noteBox", "info",
+            "Google 登录会在系统默认浏览器中完成。个人账号或操作者权限不足时，可在此重新授权。"
+            "域名级委派和服务账号签名权限需由管理员在 Google 控制台配置。")
         layout.addWidget(note)
         layout.addStretch(1)
         return page
 
     def _build_settings_page(self) -> QWidget:
         page, layout = self._page()
-        proxy_card, proxy_layout = card("网络代理")
-        self.proxy_type_combo = QComboBox()
+        save = ui.button("保存设置", "primary", "save")
+        save.clicked.connect(lambda: self._save_settings(show_message=True))
+        layout.addLayout(ui.page_heading(
+            "导出偏好", "代理与限速设置在下次启动任务时生效。", save))
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        proxy_card, proxy_layout = card("网络代理", "network")
+        self.proxy_type_combo = ui.ComboBox()
         self.proxy_type_combo.addItems(["不使用代理", "HTTP 代理", "SOCKS5 代理"])
         proxy_layout.addLayout(field_row("代理类型", self.proxy_type_combo))
         self.proxy_host_edit = QLineEdit()
@@ -494,32 +511,36 @@ class MainWindow(QMainWindow):
         proxy_layout.addLayout(field_row("用户名", self.proxy_user_edit))
         self.proxy_pass_edit = QLineEdit()
         self.proxy_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.proxy_pass_edit.setPlaceholderText("可选，仅本次运行有效，不保存")
+        self.proxy_pass_edit.setPlaceholderText("可选，仅本次运行有效")
         proxy_layout.addLayout(field_row("密码", self.proxy_pass_edit))
         buttons = QHBoxLayout()
-        self.proxy_test_button = QPushButton("测试连接")
+        self.proxy_test_button = ui.button("测试连接", icon="activity")
         self.proxy_test_button.clicked.connect(self._test_proxy)
-        self.proxy_result_label = QLabel("")
-        self.proxy_result_label.setWordWrap(True)
+        self.proxy_result_label = ui.WrappedLabel(role="message")
         buttons.addWidget(self.proxy_test_button)
         buttons.addWidget(self.proxy_result_label, 1)
         proxy_layout.addLayout(buttons)
-        layout.addWidget(proxy_card)
+        proxy_layout.addStretch()
+        columns.addWidget(proxy_card, 1)
 
-        quota_card, quota_layout = card("Google 接口配额（限速）")
-        self.quota_profile_combo = QComboBox()
+        quota_card, quota_layout = card("配额与限速", "gauge")
+        self.quota_profile_combo = ui.ComboBox()
+        profile_titles = {logic.QUOTA_PROFILE_NEW: "新项目", logic.QUOTA_PROFILE_LEGACY: "旧项目",
+                          logic.QUOTA_PROFILE_CUSTOM: "自定义上限"}
         for profile in logic.QUOTA_PROFILES:
-            self.quota_profile_combo.addItem(
-                logic.QUOTA_PROFILE_LABELS[profile], profile)
+            self.quota_profile_combo.addItem(profile_titles[profile], profile)
+            self.quota_profile_combo.setItemData(
+                self.quota_profile_combo.count() - 1,
+                logic.QUOTA_PROFILE_LABELS[profile], Qt.ToolTipRole)
         self.quota_profile_combo.currentIndexChanged.connect(
             self._on_quota_profile_changed)
         quota_layout.addLayout(field_row("配额类型", self.quota_profile_combo))
-        self.quota_units_spin = QSpinBox()
+        self.quota_units_spin = ui.SpinBox()
         self.quota_units_spin.setRange(60, 10000000)
         self.quota_units_spin.setSingleStep(100)
         self.quota_units_spin.setSuffix(" 单位/分钟")
         quota_layout.addLayout(field_row("自定义上限", self.quota_units_spin))
-        self.batch_mb_spin = QSpinBox()
+        self.batch_mb_spin = ui.SpinBox()
         self.batch_mb_spin.setRange(0, 512)
         self.batch_mb_spin.setSpecialValueText("逐封下载（推荐）")
         self.batch_mb_spin.setSuffix(" MiB")
@@ -530,8 +551,10 @@ class MainWindow(QMainWindow):
         target_row = QHBoxLayout(target_box)
         target_row.setContentsMargins(0, 0, 0, 0)
         self.quota_target_slider = QSlider(Qt.Orientation.Horizontal)
+        self.quota_target_slider.setAccessibleName("目标利用率")
         self.quota_target_slider.setRange(10, 100)
-        self.quota_target_spin = QSpinBox()
+        self.quota_target_spin = ui.SpinBox()
+        self.quota_target_spin.setAccessibleName("目标利用率")
         self.quota_target_spin.setRange(10, 100)
         self.quota_target_spin.setSuffix(" %")
         self.quota_target_slider.valueChanged.connect(
@@ -541,65 +564,54 @@ class MainWindow(QMainWindow):
         target_row.addWidget(self.quota_target_slider, 1)
         target_row.addWidget(self.quota_target_spin)
         quota_layout.addLayout(field_row("目标利用率", target_box))
-        quota_layout.addWidget(self._hint(
-            "2026 年 5 月后新建的 Google Cloud 项目为新项目口径：每用户每分钟 "
-            "6,000 配额单位，下载一封完整邮件 60 单位（约 100 封/分钟上限）；"
-            "老项目为 15,000 单位、5 单位/封。目标利用率默认 80%，"
-            "程序接近上限会主动等待，避免撞限流。"))
-        layout.addWidget(quota_card)
+        quota_layout.addWidget(ui.rule())
+        quota_layout.addWidget(ui.WrappedLabel(
+            "2026 年 5 月后新建的项目，每用户每分钟 6,000 单位，每封消耗 60 单位。"
+            "旧项目每分钟 15,000 单位，每封消耗 5 单位。自定义上限按新项目计算用量。"
+            "默认目标利用率为 80%，接近上限时自动等待。"))
+        quota_layout.addStretch()
+        columns.addWidget(quota_card, 1)
+        layout.addLayout(columns)
 
-        config_card, config_layout = card("本地配置")
-        self.config_dir_label = QLabel(str(self.config_dir))
-        self.config_dir_label.setWordWrap(True)
-        open_config = QPushButton("打开配置目录")
+        config_card, config_layout = card("本地配置", "disk")
+        self.config_dir_label = ui.WrappedLabel(str(self.config_dir), "message")
+        self.config_dir_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        open_config = ui.button("打开配置目录", icon="folder")
         open_config.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_dir))))
         config_layout.addLayout(field_row("配置目录", self.config_dir_label, open_config))
-        config_layout.addWidget(self._hint(
-            "界面设置（邮箱、目录、模式、代理）保存在此目录；"
-            "不保存任何密码、令牌或密钥内容。核心程序的授权文件也存放在此目录。"))
-        save = QPushButton("保存设置")
-        save.setObjectName("primary")
-        save.clicked.connect(lambda: self._save_settings(show_message=True))
-        save_row = QHBoxLayout()
-        save_row.addWidget(save)
-        save_row.addStretch(1)
-        config_layout.addLayout(save_row)
+        config_layout.addWidget(ui.WrappedLabel(
+            "此目录保存界面设置和独立的授权文件。代理密码仅在本次运行期间使用。"))
         layout.addWidget(config_card)
         layout.addStretch(1)
         return page
 
     def _build_log_page(self) -> QWidget:
         page, layout = self._page()
-        log_card, log_layout = card("运行日志")
         self.log_view = QPlainTextEdit()
-        self.log_view.setMaximumBlockCount(3000)
         self.log_view.setObjectName("log")
+        self.log_view.setAccessibleName("运行日志")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
-        log_layout.addWidget(self.log_view, 1)
-        buttons = QHBoxLayout()
-        clear = QPushButton("清空日志")
+        self.auto_scroll = QCheckBox("自动滚动")
+        self.auto_scroll.setChecked(True)
+        self.auto_scroll.toggled.connect(self._scroll_log)
+        clear = ui.button("清空日志", icon="trash")
         clear.clicked.connect(self.log_view.clear)
-        export = QPushButton("导出日志")
+        export = ui.button("导出日志", "primary", "download")
         export.clicked.connect(self._export_log)
-        buttons.addWidget(clear)
-        buttons.addWidget(export)
-        buttons.addStretch(1)
-        log_layout.addLayout(buttons)
-        layout.addWidget(log_card, 1)
+        layout.addLayout(ui.page_heading(
+            "会话记录", "保留最近 5,000 行，可导出为本地文本文件。",
+            self.auto_scroll, clear, export))
+        layout.addWidget(self.log_view, 1)
         return page
-
-    def _hint(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setProperty("class", "hint")
-        label.setWordWrap(True)
-        return label
 
     # ---------------------------------------------------------- settings
     def _apply_settings_to_ui(self) -> None:
         s = self.settings
         self.email_edit.setText(s.email)
+        self.directory_page.set_admin(s.admin_email)
+        self.batch_page.set_folder(s.batch_folder or str(Path.home() / "GYB-Batch"))
         self.folder_edit.setText(s.local_folder or logic.default_backup_folder(s.email))
         self.client_secrets_edit.setText(s.client_secrets_path)
         self.sa_file_edit.setText(s.service_account_path)
@@ -623,6 +635,8 @@ class MainWindow(QMainWindow):
     def _collect_settings(self) -> GuiSettings:
         s = self.settings
         s.email = self.email_edit.text().strip()
+        s.admin_email = self.directory_page.admin_email()
+        s.batch_folder = self.batch_page.folder()
         s.local_folder = self.folder_edit.text().strip()
         s.client_secrets_path = self.client_secrets_edit.text().strip()
         s.service_account_path = self.sa_file_edit.text().strip()
@@ -652,16 +666,18 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("设置已保存", 3000)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        if self.process is not None:
+        if self.process is not None or self.batch.active:
             answer = QMessageBox.question(
                 self, "任务运行中",
-                "导出任务仍在运行，确定要退出吗？进度会保存，"
+                "当前任务仍在运行，确定要退出吗？导出进度会保存，"
                 "下次打开可继续导出，已下载的邮件不会重复下载。")
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self._persist_export_state("interrupted", force=True)
-            self.process.kill()
+            if self.process is not None:
+                self._persist_export_state("interrupted", force=True)
+                self.process.kill()
+        self.batch.shutdown()
         self._save_settings()
         event.accept()
 
@@ -687,24 +703,54 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self._refresh_auth_status()
 
-    def _stage_credentials(self) -> None:
-        """Copy picked credential files where the core expects them."""
+    def _clear_client_secrets(self) -> None:
+        self.client_secrets_edit.setText("")
+        self._stage_credentials()
+        self._save_settings()
+        self._refresh_auth_status()
+
+    def _stage_credentials(self) -> logic.ClientSecretsStageResult:
+        """Stage credential files where the core expects them.
+
+        Personal mode resolves user-picked file > built-in client and
+        copies the winner to <config>/client_secrets.json; switching
+        clients invalidates authorizations bound to the old client.
+        """
         s = self._collect_settings()
-        pairs = [
-            (s.client_secrets_path, self.config_dir / "client_secrets.json"),
-            (s.service_account_path, self.config_dir / "oauth2service.json"),
-        ]
-        for source, target in pairs:
-            if not source or not Path(source).is_file():
-                continue
-            if target.exists() and Path(source).resolve() == target.resolve():
-                continue
+        try:
+            result = logic.stage_client_secrets(s.client_secrets_path,
+                                                self.config_dir)
+        except OSError:
+            self._log("无法把 OAuth 客户端写入配置目录，请检查目录权限。")
+            result = logic.ClientSecretsStageResult(
+                logic.ClientSecretsResolution(
+                    error="无法把 OAuth 客户端写入配置目录，请检查目录权限。"))
+        resolution = result.resolution
+        if resolution.error:
+            self._log(resolution.error)
+        elif result.staged:
+            source_text = ("自选" if resolution.source == logic.CLIENT_SOURCE_CUSTOM
+                           else "内置")
+            self._log(f"OAuth 客户端：{source_text}（已载入配置目录）")
+        if result.invalidated_credentials:
+            self.authorized = False
+            self._log("客户端已切换，旧授权已失效（原凭证改名保留）："
+                      + "、".join(result.invalidated_credentials)
+                      + "，请重新授权。")
+            self.statusBar().showMessage(
+                "客户端已切换，旧授权已失效，请重新授权", 6000)
+        source, target = (s.service_account_path,
+                          self.config_dir / "oauth2service.json")
+        if source and Path(source).is_file() and not (
+                target.exists()
+                and Path(source).resolve() == target.resolve()):
             shutil.copyfile(source, target)
             try:
                 os.chmod(target, 0o600)
             except OSError:
                 pass
             self._log(f"已载入凭据文件：{target.name}")
+        return result
 
     def _refresh_sa_info(self) -> None:
         info = logic.read_sa_public_info(self.sa_file_edit.text().strip()) \
@@ -744,19 +790,24 @@ class MainWindow(QMainWindow):
         email = self.email_edit.text().strip()
         state = logic.detect_unfinished(folder, email)
         self.export_state = state
+        self.backup_button.setVisible(state is None)
         if state is None:
-            self.resume_box.setVisible(False)
+            if not self.resume_box.isHidden():
+                self.resume_box.hide()
+                self.progress_status.setText(IDLE_PROGRESS)
+                self.progress_bar.setValue(0)
+                for value in self.stat_values.values():
+                    value.setText("—")
+                for total in self.stat_totals.values():
+                    total.clear()
             return
         status_text = {
             "running": "上次导出未完成（程序曾中断）",
             "interrupted": "上次导出已暂停",
             "rate_limited": "上次导出因 Google 限速中断",
-            "failed": "上次导出未完全完成",
+            "failed": "上次导出未完成",
         }.get(state.status, "上次导出未完成")
-        self.resume_label.setText(
-            f"{status_text}：已完成 {state.exported} / 共 {state.total or '—'} 封"
-            f"（{state.reconcile_text()}）。继续导出只补未完成的邮件，"
-            "已导出的不会重复下载。")
+        self.resume_label.setText(f"{status_text}。继续导出时会跳过已保存的邮件。")
         self.resume_box.setVisible(True)
         # Show saved progress so the numbers are visible before resuming.
         self.progress.total = state.total
@@ -768,8 +819,9 @@ class MainWindow(QMainWindow):
         if state.total:
             self.progress_bar.setValue(
                 min(99, int(state.exported * 100 / state.total)))
-            self.progress_status.setText(
-                f"未完成导出：{state.reconcile_text()}。")
+        remaining = f"剩余 {state.remaining:,} 封" if state.total else "总数待统计"
+        retry = f"，其中 {state.failed:,} 封待重试" if state.failed else ""
+        self.progress_status.setText(f"已导出 {state.exported:,} 封，{remaining}{retry}。")
 
     def _persist_export_state(self, status: str, force: bool = False) -> None:
         if self.current_action not in ("backup", "") and status == "running":
@@ -816,28 +868,22 @@ class MainWindow(QMainWindow):
         self.quota_bar.setValue(percent)
         state = "bad" if quota.percent >= 90 else \
             "warn" if quota.percent >= 70 else "ok"
-        self.quota_bar.setProperty("state", state)
-        self.quota_bar.style().unpolish(self.quota_bar)
-        self.quota_bar.style().polish(self.quota_bar)
+        ui.set_state(self.quota_bar, state)
         self.quota_used_label.setText(
-            f"本分钟配额：{quota.used_window:,} / {quota.limit:,} 单位"
-            f"（{quota.percent:.0f}%，目标上限 {quota.target_limit:,}）")
+            f"本分钟已用 {quota.used_window:,} / {quota.limit:,} 单位"
+            f"（{quota.percent:.0f}%）  ·  目标上限 {quota.target_limit:,}")
         rate = logic.messages_per_minute(self.rate_samples)
-        self.quota_values["rate"].setText(
-            f"{rate:.0f} 封/分钟" if rate else "—")
-        self.quota_values["remaining"].setText(
-            f"{quota.remaining_units:,} 单位\n"
-            f"约 {quota.remaining_messages} 封")
+        self.quota_values["rate"].setText(f"{rate:,.0f}" if rate else "—")
+        self.quota_values["remaining"].setText(f"{quota.remaining_units:,}")
+        self.quota_details["remaining"].setText(f"单位，约 {quota.remaining_messages:,} 封")
         remaining = self.progress.remaining
         if not remaining and self.progress.to_backup:
             remaining = max(0, self.progress.to_backup
                             - self.progress.backed_up)
-        self.quota_values["eta"].setText(
-            logic.format_duration(
-                logic.eta_seconds(remaining, rate, quota))
-            if remaining else "—")
-        self.quota_values["cumulative"].setText(
-            f"{quota.total_units:,} 单位\n{quota.total_calls} 次调用")
+        eta = logic.eta_seconds(remaining, rate, quota) if remaining else None
+        ui.set_metric(self.quota_values["eta"], logic.format_duration(eta))
+        ui.set_metric(self.quota_values["cumulative"], f"{quota.total_units:,}")
+        self.quota_details["cumulative"].setText(f"单位，{quota.total_calls:,} 次调用")
         self._refresh_wait_label()
 
     def _refresh_wait_label(self) -> None:
@@ -851,6 +897,7 @@ class MainWindow(QMainWindow):
             self.quota_wait_label.setText("今日配额已用完，进度已保存")
         else:
             self.quota_wait_label.setText("")
+        self.quota_wait_label.setVisible(bool(self.quota_wait_label.text()))
 
     def _on_tick(self) -> None:
         if self.process is not None:
@@ -860,7 +907,12 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- auth
     def _on_mode_changed(self, mode: str) -> None:
-        self.auth_stack.setCurrentIndex(logic.MODES.index(mode))
+        current = logic.MODES.index(mode)
+        # Do not reserve space for the personal-mode controls in shorter modes.
+        for index in range(self.auth_stack.count()):
+            vertical = QSizePolicy.Preferred if index == current else QSizePolicy.Ignored
+            self.auth_stack.widget(index).setSizePolicy(QSizePolicy.Preferred, vertical)
+        self.auth_stack.setCurrentIndex(current)
         self.authorize_button.setText(
             "检查授权" if mode == logic.MODE_SERVICE_ACCOUNT else "前往 Google 授权")
         self.authorized = False
@@ -868,28 +920,41 @@ class MainWindow(QMainWindow):
 
     def _refresh_auth_status(self) -> None:
         s = self._collect_settings()
-        state, text, color = "warn", "待授权", "#d99a16"
+        state, text = "warn", "待授权"
         if self.authorized:
-            state, text, color = "ok", "已授权", "#2e9e4f"
+            state, text = "ok", "已授权"
         elif s.mode == logic.MODE_PERSONAL:
+            resolution = logic.resolve_client_secrets(s.client_secrets_path)
             cfg = self.config_dir / f"{s.email}.cfg" if s.email else None
-            if cfg and cfg.is_file():
-                state, text, color = "ok", "已授权（本地凭证）", "#2e9e4f"
-            elif not s.client_secrets_path:
-                state, text, color = "bad", "缺少 OAuth 客户端文件", "#c0392b"
+            if resolution.error:
+                state, text = "bad", "OAuth 客户端文件不可用"
+            elif cfg and cfg.is_file():
+                matches = logic.credential_matches_client(
+                    self.config_dir, s.email, resolution.client_id)
+                if matches is False:
+                    state, text = "warn", "客户端已切换，需重新授权"
+                else:
+                    state, text = "ok", "已授权（本地凭证）"
+            elif resolution.available:
+                source_text = ("自选客户端" if resolution.source
+                               == logic.CLIENT_SOURCE_CUSTOM else "内置客户端")
+                text = f"待授权（{source_text}，点「前往 Google 授权」登录）"
+            else:
+                state, text = "bad", "缺少 OAuth 客户端文件"
         elif s.mode == logic.MODE_SERVICE_ACCOUNT:
             if not s.service_account_path:
-                state, text, color = "bad", "缺少服务账号密钥文件", "#c0392b"
+                state, text = "bad", "缺少服务账号密钥文件"
             else:
                 text = "待检查授权"
+        elif self.batch.authorized:
+            state, text = "ok", "组织与批量任务已登录"
         else:
-            text = "每次运行需浏览器登录"
-        self.lamp.setStyleSheet(f"color: {color};")
-        self.auth_status_label.setText(f"授权状态：{text}（{logic.MODE_LABELS[s.mode]}）")
-        self.auth_pill.setText(f"授权：{text}")
-        self.auth_pill.setProperty("state", state)
-        self.auth_pill.style().unpolish(self.auth_pill)
-        self.auth_pill.style().polish(self.auth_pill)
+            text = "启动任务时在浏览器登录"
+        self.auth_status_label.setText(f"{logic.MODE_LABELS[s.mode]} · {text}")
+        self.auth_pill.setText({"ok": "已授权", "bad": "授权配置不完整", "warn": "待授权"}[state])
+        self.auth_pill.setToolTip(self.auth_status_label.text())
+        ui.set_state(self.auth_pill, state)
+        self.auth_banner.set_state(state)
 
     def _authorize(self) -> None:
         # Authorize = impossible-search count in every mode: it runs the
@@ -921,7 +986,7 @@ class MainWindow(QMainWindow):
         return [sys.executable, "-u", str(core)]
 
     def _start(self, action: str) -> None:
-        if self.process is not None:
+        if self.process is not None or self.batch.active:
             QMessageBox.information(self, "任务运行中", "已有任务在运行，请等待完成或先停止。")
             return
         s = self._collect_settings()
@@ -929,11 +994,18 @@ class MainWindow(QMainWindow):
         if problems:
             QMessageBox.warning(self, "请先完善配置", "\n".join(problems))
             if action in ("authorize", "check-service-account"):
-                self.stack.setCurrentIndex(1)
-                self.nav_group.button(1).setChecked(True)
+                self._goto_page(1)
             return
         self._save_settings()
-        self._stage_credentials()
+        stage_result = self._stage_credentials()
+        if s.mode == logic.MODE_PERSONAL and not stage_result.staged:
+            QMessageBox.warning(
+                self, "OAuth 客户端不可用",
+                stage_result.resolution.error
+                or "缺少 OAuth 客户端文件，请在「账号与授权」页高级选项中导入。")
+            self._goto_page(1)
+            self._refresh_auth_status()
+            return
         # The core checks GitHub for updates weekly and may pause 15s with a
         # console prompt; a fresh lastcheck.txt keeps GUI runs non-interactive.
         try:
@@ -960,12 +1032,7 @@ class MainWindow(QMainWindow):
 
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUNBUFFERED", "1")
-        env.insert("PYTHONIOENCODING", "utf-8")
-        for key, value in logic.proxy_env(s, self.proxy_pass_edit.text()).items():
-            env.insert(key, value)
-        process.setProcessEnvironment(env)
+        process.setProcessEnvironment(self.core_environment())
         process.readyReadStandardOutput.connect(self._on_output)
         process.finished.connect(self._on_finished)
         process.errorOccurred.connect(self._on_process_error)
@@ -982,6 +1049,15 @@ class MainWindow(QMainWindow):
         stdin_text = logic.stdin_for_mode(s.mode)
         if stdin_text:
             process.write(stdin_text.encode("utf-8"))
+
+    def core_environment(self) -> QProcessEnvironment:
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("GYB_NO_CONSOLE_AUTH", "1")
+        env.insert("PYTHONIOENCODING", "utf-8")
+        for key, value in logic.proxy_env(self.settings, self.proxy_pass_edit.text()).items():
+            env.insert(key, value)
+        return env
 
     def _stop(self) -> None:
         if self.process is None:
@@ -1000,6 +1076,8 @@ class MainWindow(QMainWindow):
         self.authorize_button.setEnabled(not running)
         self.reauthorize_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
+        self.stop_button.setVisible(running and not self.batch.active)
+        self.backup_button.setVisible(self.resume_box.isHidden() and self.stop_button.isHidden())
         if hasattr(self, "resume_button"):
             self.resume_button.setEnabled(not running)
 
@@ -1049,21 +1127,21 @@ class MainWindow(QMainWindow):
     def _update_progress_ui(self) -> None:
         p = self.progress
         self.progress_bar.setValue(p.percent)
-        self.stat_values["total"].setText(str(p.total) if p.total else "—")
-        self.stat_values["already"].setText(str(p.already) if p.already else "—")
-        self.stat_values["backed"].setText(
-            f"{p.backed_up} / {p.to_backup}" if p.to_backup else str(p.backed_up or "—"))
-        self.stat_values["refresh"].setText(
-            f"{p.refreshed} / {p.to_refresh}" if p.to_refresh else "—")
+        for key, count in (("total", p.total), ("already", p.already)):
+            self.stat_values[key].setText(f"{count:,}" if count else "—")
+        for key, count, total in (("backed", p.backed_up, p.to_backup),
+                                  ("refresh", p.refreshed, p.to_refresh)):
+            self.stat_values[key].setText(f"{count:,}" if count or total else "—")
+            self.stat_totals[key].setText(f"共 {total:,}" if total else "")
         if p.phase == "listing":
-            self.progress_status.setText(f"正在获取邮件列表，已发现 {p.total} 封…")
+            self.progress_status.setText(f"正在获取邮件列表，已发现 {p.total:,} 封…")
         elif p.phase == "examine":
-            self.progress_status.setText(f"正在核对本地已导出邮件，共 {p.total} 封…")
+            self.progress_status.setText(f"正在核对本地已导出邮件，共 {p.total:,} 封…")
         elif p.phase == "backup":
             self.progress_status.setText(
-                f"正在下载邮件：{p.backed_up} / {p.to_backup}（已跳过已导出 {p.already} 封）")
+                f"正在下载邮件 {p.backed_up:,} / {p.to_backup:,}，已跳过 {p.already:,} 封。")
         elif p.phase == "refresh":
-            self.progress_status.setText(f"正在刷新标签：{p.refreshed} / {p.to_refresh}")
+            self.progress_status.setText(f"正在刷新标签 {p.refreshed:,} / {p.to_refresh:,}")
 
     def _on_process_error(self, _error) -> None:
         if self.process is not None and self.process.state() == QProcess.ProcessState.NotRunning:
@@ -1099,11 +1177,11 @@ class MainWindow(QMainWindow):
                         self.progress.quota.state == "daily_limit":
                     status = "rate_limited" if exit_code == 21 else "failed"
                     self.progress_status.setText(
-                        "导出未完全完成，进度已保存，可继续导出补齐差额。")
+                        "部分邮件未导出。进度已保存，可继续导出。")
                 else:
                     status = "failed"
                     self.progress_status.setText(
-                        "操作未完成，详见弹出的说明与运行日志；"
+                        "操作未完成，详见运行日志。"
                         "已导出的邮件已保存，可继续导出。")
                 # _persist needs the action context restored briefly.
                 self.current_action = action
@@ -1125,10 +1203,10 @@ class MainWindow(QMainWindow):
             count = self.progress.count_result
             self.progress_bar.setValue(100)
             self.progress_status.setText(
-                f"统计完成：该邮箱全部邮件共 {count} 封。" if count is not None
+                f"统计完成，共 {count:,} 封邮件。" if count is not None
                 else "统计完成。")
             if count is not None:
-                self.stat_values["total"].setText(str(count))
+                self.stat_values["total"].setText(f"{count:,}")
         elif action == "backup":
             self.progress.phase = "done"
             self.progress_bar.setValue(100)
@@ -1187,12 +1265,12 @@ class MainWindow(QMainWindow):
 
     def _goto_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
-        self.nav_group.button(index).setChecked(True)
 
     # ------------------------------------------------------------- proxy
     def _test_proxy(self) -> None:
         s = self._collect_settings()
         self.proxy_result_label.setText("正在测试…")
+        ui.set_state(self.proxy_result_label, "info")
         self.proxy_test_button.setEnabled(False)
 
         def run() -> None:
@@ -1204,18 +1282,48 @@ class MainWindow(QMainWindow):
     def _on_proxy_test_done(self, ok: bool, message: str) -> None:
         self.proxy_test_button.setEnabled(True)
         self.proxy_result_label.setText(message)
-        self.proxy_result_label.setStyleSheet(
-            "color: #1e6b34;" if ok else "color: #9c2323;")
+        ui.set_state(self.proxy_result_label, "ok" if ok else "bad")
         self._log(f"代理测试：{message}")
+
+    def _scroll_log(self, enabled: bool) -> None:
+        if enabled:
+            bar = self.log_view.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
     def _log(self, text: str) -> None:
         if hasattr(self, "log_view"):
+            if self.auto_scroll.isChecked():
+                self.log_view.appendPlainText(text)
+                self._scroll_log(True)
+                return
+            # Keep the same line in view even as the block cap evicts old rows.
+            bar = self.log_view.verticalScrollBar()
+            first = self.log_view.firstVisibleBlock()
+            offset = bar.value() - first.firstLineNumber()
             self.log_view.appendPlainText(text)
+            bar.setValue(first.firstLineNumber() + offset if first.isValid() else 0)
+
+
+def ensure_std_streams() -> None:
+    """Windowed PyInstaller builds have sys.stdout/stderr = None; any
+    stray print or traceback formatting then crashes with a popup.
+    Point them at devnull so writes are harmless. Covers the GUI, the
+    --gyb-core subprocess and multiprocessing children (which re-enter
+    through main via freeze_support)."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None or getattr(stream, "closed", False):
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8",
+                                    errors="replace"))
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_std_streams()
     argv = list(sys.argv if argv is None else argv)
     multiprocessing.freeze_support()
+    if "--gyb-batch" in argv:
+        import gyb_batch_core
+        return gyb_batch_core.main()
     if "--gyb-core" in argv:
         # Frozen GUI exe re-invoked as the backup core subprocess.
         import gyb
@@ -1224,10 +1332,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     app = QApplication(argv)
     app.setApplicationName(logic.APP_NAME)
+    app.setStyle("Fusion")
     font = QFont()
-    font.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei",
-                      "Noto Sans CJK SC", "PingFang SC", "sans-serif"])
-    font.setPointSize(10)
+    font.setFamilies(ui.FONTS)
+    font.setPixelSize(14)
     app.setFont(font)
     app.setStyleSheet(QSS)
     window = MainWindow()
