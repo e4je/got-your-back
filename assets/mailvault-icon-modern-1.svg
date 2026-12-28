@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="m-base" gradientUnits="userSpaceOnUse" x1="120" y1="0" x2="824" y2="1024">
+      <stop stop-color="#184D80"/>
+      <stop offset=".48" stop-color="#102A53"/>
+      <stop offset="1" stop-color="#15194C"/>
+    </linearGradient>
+    <radialGradient id="m-light" gradientUnits="userSpaceOnUse" cx="984" cy="950" r="730">
+      <stop stop-color="#6545E8" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#483ADF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="m-left" gradientUnits="userSpaceOnUse" x1="318" y1="410" x2="150" y2="800">
+      <stop stop-color="#1252BF"/>
+      <stop offset=".51" stop-color="#219EFF"/>
+      <stop offset="1" stop-color="#46EEFF"/>
+    </linearGradient>
+    <linearGradient id="m-right" gradientUnits="userSpaceOnUse" x1="706" y1="410" x2="874" y2="800">
+      <stop stop-color="#3530B5"/>
+      <stop offset=".55" stop-color="#695CFF"/>
+      <stop offset="1" stop-color="#B69DFF"/>
+    </linearGradient>
+    <linearGradient id="m-under" gradientUnits="userSpaceOnUse" x1="160" y1="266" x2="492" y2="539">
+      <stop stop-color="#BDFFF6"/>
+      <stop offset=".5" stop-color="#36E5FD"/>
+      <stop offset="1" stop-color="#1168D8"/>
+    </linearGradient>
+    <linearGradient id="m-over" gradientUnits="userSpaceOnUse" x1="451" y1="586" x2="856" y2="256">
+      <stop stop-color="#5EEAFF"/>
+      <stop offset=".5" stop-color="#43A2FF"/>
+      <stop offset="1" stop-color="#AE8DFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="220" fill="url(#m-base)"/>
+  <rect width="1024" height="1024" rx="220" fill="url(#m-light)"/>
+  <path fill="url(#m-left)" d="
+    M152 334 L320 388 V634 Q320 704 254 747
+    L197 784 Q152 813 152 759 Z"/>
+  <path fill="url(#m-right)" d="
+    M872 334 L704 388 V634 Q704 704 770 747
+    L827 784 Q872 813 872 759 Z"/>
+  <path fill="url(#m-under)" d="
+    M152 342 V316 C152 234 240 194 304 248 L512 424
+    L560 485 L416 565 Z"/>
+  <path fill="url(#m-over)" d="
+    M380 535 C420 545 448 478 512 424 L720 248
+    C784 194 872 234 872 316 V342 L580 589
+    C540 623 484 623 444 589 Z"/>
+</svg>

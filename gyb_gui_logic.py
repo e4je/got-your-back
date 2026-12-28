@@ -12,16 +12,16 @@ import hashlib
 import json
 import os
 import re
-import socket
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
-APP_NAME = "GYB 邮件导出"
-APP_SUBTITLE = "Got Your Back · Gmail Backup"
+APP_NAME = "MailVault"
+APP_SUBTITLE = "组织邮箱备份"
 CORE_VERSION = "1.97"
 
 MODE_PERSONAL = "personal"
@@ -55,7 +55,8 @@ SERVICE_ACCOUNT_SCOPE = "https://mail.google.com/"
 ADMIN_DWD_URL = "https://admin.google.com/ac/owl/domainwidedelegation"
 IAM_SERVICE_ACCOUNTS_URL = "https://console.cloud.google.com/iam-admin/serviceaccounts"
 
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# The personal address also forms a filename in the credential directory.
+EMAIL_RE = re.compile(r'^[^@/\\:\s\x00]+@[^@/\\:\s\x00]+\.[^@/\\:\s\x00]+$')
 SA_EMAIL_RE = re.compile(r"^[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com$")
 
 # Gmail API quota profiles (per user per minute). "new" = projects created
@@ -65,12 +66,16 @@ QUOTA_PROFILE_NEW = "new"
 QUOTA_PROFILE_LEGACY = "legacy"
 QUOTA_PROFILE_CUSTOM = "custom"
 QUOTA_PROFILES = (QUOTA_PROFILE_NEW, QUOTA_PROFILE_LEGACY, QUOTA_PROFILE_CUSTOM)
+QUOTA_PROFILE_TITLES = {
+    QUOTA_PROFILE_NEW: "新项目", QUOTA_PROFILE_LEGACY: "旧项目", QUOTA_PROFILE_CUSTOM: "自定义上限",
+}
 QUOTA_PROFILE_LABELS = {
     QUOTA_PROFILE_NEW: "新项目（6,000 单位/分钟，raw 邮件 60/封）",
     QUOTA_PROFILE_LEGACY: "老项目（15,000 单位/分钟，邮件 5/封）",
     QUOTA_PROFILE_CUSTOM: "自定义上限（按新项目成本计）",
 }
 QUOTA_LIMITS = {QUOTA_PROFILE_NEW: 6000, QUOTA_PROFILE_LEGACY: 15000}
+CUSTOM_QUOTA_RANGE = (60, 10_000_000)
 QUOTA_COST_PER_MESSAGE = {QUOTA_PROFILE_NEW: 60, QUOTA_PROFILE_LEGACY: 5,
                           QUOTA_PROFILE_CUSTOM: 60}
 EXPORT_STATE_FILENAME = ".gyb-export-state.json"
@@ -123,8 +128,18 @@ class GuiSettings:
     quota_profile: str = QUOTA_PROFILE_NEW
     quota_units_per_minute: int = 6000   # only used by custom profile
     quota_target_percent: int = 80       # proactive throttle target
+    adaptive_quota: bool = True
+    auto_detect_quota: bool = True
     batch_folder: str = ""
     admin_email: str = ""
+    # Keyless operator login persistence (DPAPI-encrypted, Windows only;
+    # the token itself is never in this settings file).
+    remember_login: bool = True
+    organize_view: bool = True
+
+    @property
+    def quota_limit(self) -> int:
+        return QUOTA_LIMITS.get(self.quota_profile, self.quota_units_per_minute)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -144,6 +159,14 @@ class GuiSettings:
             settings.proxy_type = "none"
         if settings.quota_profile not in QUOTA_PROFILES:
             settings.quota_profile = QUOTA_PROFILE_NEW
+        if not isinstance(settings.adaptive_quota, bool):
+            settings.adaptive_quota = True
+        if not isinstance(settings.auto_detect_quota, bool):
+            settings.auto_detect_quota = True
+        if not isinstance(settings.remember_login, bool):
+            settings.remember_login = True
+        if not isinstance(settings.organize_view, bool):
+            settings.organize_view = True
         try:
             settings.quota_units_per_minute = max(
                 60, int(settings.quota_units_per_minute))
@@ -173,8 +196,13 @@ def save_settings(settings: GuiSettings, config_dir: Path | None = None) -> Path
     folder = config_dir or app_config_dir()
     folder.mkdir(parents=True, exist_ok=True)
     path = settings_path(folder)
+    data = settings.to_dict()
+    # Users sometimes paste a complete proxy URL (including the password).
+    # Closing the window also saves settings, even if validation failed.
+    if re.search(r"[@/?#\\]", settings.proxy_host):
+        data["proxy_host"] = ""
     path.write_text(
-        json.dumps(settings.to_dict(), ensure_ascii=False, indent=2),
+        json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     return path
@@ -186,6 +214,36 @@ def resource_dir() -> Path:
     if meipass:
         return Path(meipass)
     return Path(__file__).resolve().parent
+
+
+def bundled_ca_certs() -> str | None:
+    """CA bundle shipped with the app, or None if it is missing.
+
+    The frozen build deliberately does not collect certifi/httplib2 CA
+    data (tools/hooks), so httplib2's default CA_CERTS points at a
+    certifi/cacert.pem that does not exist inside the exe and every TLS
+    handshake dies at context construction.  Every transport we create
+    must therefore pass this bundle explicitly (or via ensure_ca_env
+    before httplib2 is first imported).
+    """
+    path = resource_dir() / "cacerts.pem"
+    return str(path) if path.is_file() else None
+
+
+def ensure_ca_env() -> None:
+    """Point CA env vars at the bundled bundle before httplib2 imports.
+
+    httplib2 freezes CA_CERTS at import time from HTTPLIB2_CA_CERTS /
+    certifi; in the frozen exe the certifi data file is absent, so any
+    process that imports httplib2 before gyb.py sets the env (GUI proxy
+    test, batch core) gets a dangling path.  Call at every entry point.
+    """
+    ca = bundled_ca_certs()
+    if not ca:
+        return
+    for name in ("HTTPLIB2_CA_CERTS", "SSL_CERT_FILE",
+                 "REQUESTS_CA_BUNDLE", "DEFAULT_CA_BUNDLE_PATH"):
+        os.environ[name] = ca
 
 
 def embedded_client_secrets_path(base_dir: Path | None = None) -> Path | None:
@@ -306,6 +364,12 @@ def _credential_client_id(cfg_path: Path) -> str:
     return ""
 
 
+def _same_client(first: str, second: str) -> bool:
+    # The upstream core strips this suffix before requesting personal OAuth.
+    suffix = ".apps.googleusercontent.com"
+    return first.removesuffix(suffix) == second.removesuffix(suffix)
+
+
 def credential_matches_client(
     config_dir: Path, email: str, client_id: str,
 ) -> bool | None:
@@ -318,7 +382,7 @@ def credential_matches_client(
     saved = _credential_client_id(cfg)
     if not saved:
         return None
-    return saved == client_id
+    return _same_client(saved, client_id)
 
 
 def stage_client_secrets(
@@ -388,7 +452,7 @@ def stage_client_secrets(
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     for cfg in sorted(config_dir.glob("*.cfg")):
         saved = _credential_client_id(cfg)
-        if saved and saved != resolution.client_id:
+        if saved and not _same_client(saved, resolution.client_id):
             renamed = cfg.with_name(f"{cfg.name}.invalid-{stamp}")
             try:
                 cfg.replace(renamed)
@@ -416,7 +480,9 @@ def validate_settings(
     if (action in ("backup", "batch") and settings.quota_profile == QUOTA_PROFILE_CUSTOM
             and settings.quota_units_per_minute * settings.quota_target_percent < 6000):
         problems.append("自定义上限乘以目标利用率后须至少为 60 单位，才能下载一封完整邮件。")
-    if action not in ("batch", "directory") and not EMAIL_RE.match((settings.email or "").strip()):
+    operator_login = action == "authorize" and settings.mode == MODE_KEYLESS
+    if (not operator_login and action not in ("batch", "directory")
+            and not EMAIL_RE.fullmatch((settings.email or "").strip())):
         problems.append("请填写有效的邮箱地址。")
     if action in ("batch", "directory") and settings.mode != MODE_KEYLESS:
         return ["请在「账号与授权」选择 Workspace 无密钥只读模式。"]
@@ -443,17 +509,14 @@ def validate_settings(
                     "此版本未内置 OAuth 客户端，个人模式需要先在「账号与授权」页"
                     "高级选项中选择自己的 client_secrets.json 文件"
                     "（Google Cloud 控制台创建桌面应用类型 OAuth 客户端后下载）。")
-    if settings.mode == MODE_SERVICE_ACCOUNT and not settings.service_account_path:
+    if settings.mode == MODE_SERVICE_ACCOUNT and not Path(settings.service_account_path).is_file():
         problems.append("服务账号模式需要先在「账号与授权」页选择服务账号密钥 JSON 文件。")
     if settings.mode == MODE_KEYLESS and not SA_EMAIL_RE.match(
         (settings.impersonate_service_account or "").strip()
     ):
         problems.append("无密钥模式需要填写服务账号邮箱（…@….iam.gserviceaccount.com）。")
     if settings.proxy_type != "none":
-        if not settings.proxy_host.strip():
-            problems.append("已启用代理但未填写代理主机。")
-        if not (1 <= int(settings.proxy_port or 0) <= 65535):
-            problems.append("代理端口应在 1–65535 之间。")
+        problems.extend(_proxy_errors(settings))
     return problems
 
 
@@ -461,10 +524,12 @@ def build_core_args(
     settings: GuiSettings,
     action: str,
     config_dir: Path,
+    organize_root: str | Path | None = None,
 ) -> list[str]:
     """Assemble gyb.py CLI arguments for count / backup / authorize runs.
 
-    ``authorize`` is implemented as a count with an impossible search so the
+    Keyless login needs only the operator and the service account. Other
+    modes use a count with an impossible search so the
     core performs its normal OAuth flow (system browser) and then exits
     quickly; For SA mode the same impossible count verifies the exact
     service-account backup path (the core's check-service-account also
@@ -472,6 +537,10 @@ def build_core_args(
     """
     if action not in ("count", "backup", "authorize", "check-service-account"):
         raise ValueError(f"unsupported GUI action: {action}")
+    if action == "authorize" and settings.mode == MODE_KEYLESS:
+        return ["--action", "authorize-operator", "--config-folder", str(config_dir),
+                "--impersonate-service-account", settings.impersonate_service_account.strip(),
+                "--remember-operator-login"]
     core_action = "count" if action == "authorize" else action
     address = settings.email.strip()
     args = [
@@ -492,9 +561,13 @@ def build_core_args(
         args += ["--local-folder", settings.local_folder.strip()]
         # Skip label refresh for already-exported mail: under the new
         # quota profile each refresh costs 20 units/message, which would
-        # burn the budget on resume runs. Labels are captured when a
-        # message is first downloaded.
+        # burn the budget on resume runs. With the view enabled the core
+        # fetches metadata only for messages touched by incremental history.
         args.append("--fast-incremental")
+        if settings.organize_view:
+            root = organize_root or (Path(settings.local_folder.strip())
+                                     / "整理视图")
+            args += ["--organize-view", str(root)]
         if settings.batch_mb:
             args += ["--memory-limit", str(settings.batch_mb)]
         else:
@@ -502,6 +575,8 @@ def build_core_args(
     # Proactive quota throttling + statistics in the core.
     args += ["--quota-profile", settings.quota_profile,
              "--quota-target-percent", str(settings.quota_target_percent)]
+    if not settings.adaptive_quota:
+        args.append("--no-adaptive-quota")
     if settings.quota_profile == QUOTA_PROFILE_CUSTOM:
         args += ["--quota-units-per-minute",
                  str(settings.quota_units_per_minute)]
@@ -510,6 +585,13 @@ def build_core_args(
     elif settings.mode == MODE_KEYLESS:
         args += ["--impersonate-service-account",
                  settings.impersonate_service_account.strip()]
+        # Unified authorization: only the auth page (authorize action)
+        # opens a browser and stores the login; count/backup reuse it.
+        args.append("--remember-operator-login")
+        if action in ("count", "backup"):
+            args.append("--require-remembered-login")
+    elif settings.mode == MODE_PERSONAL and action in ("count", "backup"):
+        args.append("--require-remembered-login")
     return args
 
 
@@ -524,6 +606,22 @@ def stdin_for_mode(mode: str) -> str:
     if mode == MODE_PERSONAL:
         return "1\n5\n6\n7\n"
     return ""
+
+
+def _proxy_errors(settings: GuiSettings) -> list[str]:
+    problems = []
+    host = settings.proxy_host.strip()
+    if not host:
+        problems.append("已启用代理但未填写代理主机。")
+    elif re.search(r"[\s@/#?\\]", host):
+        problems.append("代理主机只填写主机名或 IP，用户名和密码请分别填写。")
+    try:
+        port = int(settings.proxy_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not 1 <= port <= 65535:
+        problems.append("代理端口应在 1–65535 之间。")
+    return problems
 
 
 def proxy_env(settings: GuiSettings, proxy_password: str = "") -> dict[str, str]:
@@ -548,38 +646,249 @@ def proxy_env(settings: GuiSettings, proxy_password: str = "") -> dict[str, str]
     }
 
 
-def test_proxy(settings: GuiSettings, timeout: float = 8.0) -> tuple[bool, str]:
-    """Best-effort proxy reachability check (TCP + protocol greeting)."""
-    host, port = settings.proxy_host.strip(), int(settings.proxy_port or 0)
+def decode_proxy_info(info):
+    """httplib2 passes URL-escaped credentials to PySocks verbatim."""
+    if info is not None:
+        if info.proxy_user:
+            info.proxy_user = unquote(info.proxy_user)
+        if info.proxy_pass:
+            info.proxy_pass = unquote(info.proxy_pass)
+    return info
+
+
+def gui_proxy_info(settings: GuiSettings, proxy_password: str = ""):
+    """Match the core's HTTPS proxy without changing the GUI process environment."""
+    ensure_ca_env()
+    import httplib2
     if settings.proxy_type == "none":
-        return True, "未启用代理，将直接连接。"
-    if not host or not port:
-        return False, "请先填写代理主机和端口。"
+        # Explicit None disables the proxy in httplib2; falling back to
+        # the environment would let quota detection (GUI process, whose
+        # env is never cleaned) silently use a system proxy the user
+        # turned off in settings.
+        return None
+    if _proxy_errors(settings):
+        raise ValueError("Invalid proxy configuration")
+    env = proxy_env(settings, proxy_password)
+    return decode_proxy_info(httplib2.proxy_info_from_url(
+        env["HTTPS_PROXY"], "https", noproxy=env["NO_PROXY"]))
+
+
+PROXY_TEST_HOSTS = (
+    ("gmail.googleapis.com", "Gmail 接口"),
+    ("admin.googleapis.com", "组织目录接口"),
+    ("iamcredentials.googleapis.com", "签名接口"),
+    # Remembered-login refresh talks to this host; Gmail being reachable
+    # does not prove the proxy rules let the login refresh through.
+    ("oauth2.googleapis.com", "登录接口"),
+)
+
+
+def _proxy_failure_reason(exc: Exception) -> str:
+    """Classify a probe failure without ever forwarding exception text.
+
+    The stage matters: a refused/rejected proxy handshake usually means
+    the port is not listening or the proxy type (HTTP vs SOCKS5) does
+    not match what listens there, while a TLS failure means the proxy
+    tunnel opened and something after it broke.
+
+    Real PySocks negotiation wraps the interesting error: a CONNECT
+    403/407/502 surfaces as GeneralProxyError(socket_err=HTTPError),
+    and google-auth wraps again in TransportError.  Unwrap
+    socket_err/__cause__/__context__/exception args (cycle-safe) and
+    prefer the most specific inner category over generic outer ones.
+    """
+    import socket
+    import ssl
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            if settings.proxy_type == "socks5":
-                sock.sendall(b"\x05\x01\x00")
-                reply = sock.recv(2)
-                if len(reply) == 2 and reply[0] == 5:
-                    return True, f"SOCKS5 代理 {host}:{port} 可达。"
-                return False, f"{host}:{port} 未返回 SOCKS5 响应，请确认代理类型。"
-            sock.sendall(
-                b"CONNECT gmail.googleapis.com:443 HTTP/1.1\r\n"
-                b"Host: gmail.googleapis.com:443\r\n\r\n"
-            )
-            reply = sock.recv(256).decode("latin-1", "replace")
-            first = reply.splitlines()[0] if reply else ""
-            if " 200" in first:
-                return True, f"HTTP 代理 {host}:{port} 可达，且能连通 Gmail 接口。"
-            return False, f"代理已响应但 CONNECT 未成功：{first or '无响应'}"
-    except OSError as exc:
-        return False, f"无法连接代理 {host}:{port}：{exc}"
+        import socks
+    except ImportError:  # pragma: no cover - PySocks ships with the app
+        socks = None
+
+    def classify_one(e) -> str:
+        if isinstance(e, FileNotFoundError):
+            # CA bundle path dangling inside the frozen exe (see
+            # bundled_ca_certs); not a network or proxy problem at all.
+            return "本地证书文件缺失"
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return "TLS 证书验证失败"
+        if isinstance(e, (ssl.SSLError, ssl.CertificateError)):
+            return "TLS 握手失败"
+        if isinstance(e, (TimeoutError, socket.timeout)):
+            return "连接超时"
+        if socks is not None and isinstance(e, socks.HTTPError):
+            # PySocks raises HTTPError("403: Forbidden..."); the leading
+            # code alone is safe and tells 403 (rule) from 407 (auth)
+            # from 502 (upstream).  Never forward the rest.
+            match = re.match(r"([1-5][0-9]{2})\b",
+                             str(getattr(e, "msg", "") or ""))
+            if match:
+                return f"代理拒绝连接（CONNECT {match.group(1)}）"
+            return "代理拒绝连接"
+        if socks is not None and isinstance(e, socks.ProxyConnectionError):
+            return "连不上代理端口"
+        import http.client
+        if isinstance(e, http.client.RemoteDisconnected):
+            return "对端未返回响应即断开"
+        if isinstance(e, http.client.IncompleteRead):
+            return "响应读取不完整"
+        if isinstance(e, http.client.BadStatusLine):
+            return "HTTP 响应格式异常"
+        if isinstance(e, ConnectionAbortedError):
+            return "连接被本机或网络中止"
+        if isinstance(e, BrokenPipeError):
+            return "请求发送时连接已断开"
+        if isinstance(e, (ConnectionRefusedError, ConnectionResetError,
+                          socket.gaierror)):
+            return "连不上代理端口"
+        if socks is not None and isinstance(e, socks.ProxyError):
+            return "代理拒绝连接"
+        if isinstance(e, OSError):
+            return "网络连接失败"
+        return "连接失败"
+
+    generic = ("连接失败", "网络连接失败", "代理拒绝连接")
+    seen = set()
+    stack = [exc]
+    best = "连接失败"
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        reason = classify_one(current)
+        if reason not in generic:
+            return reason
+        if best == "连接失败":
+            best = reason
+        for inner in (getattr(current, "socket_err", None),
+                      current.__cause__, current.__context__):
+            if isinstance(inner, BaseException):
+                stack.append(inner)
+        for arg in getattr(current, "args", ()) or ():
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return best
+
+
+# Failures at the proxy handshake itself; only these justify probing
+# whether the same port actually speaks the other proxy protocol.
+_PROXY_STAGE_REASONS = ("连不上代理端口", "代理拒绝连接", "连接超时")
+
+
+def _proxy_connect_ok(proxy, target: str, timeout: float) -> tuple[bool, str]:
+    # A CONNECT acknowledgement alone can precede an upstream rejection.
+    # Complete the same verified TLS handshake as the core, without API calls.
+    # Pass the bundled CA explicitly: httplib2's default CA_CERTS points
+    # at certifi data that the frozen exe does not ship, and constructing
+    # the connection then raises FileNotFoundError before any network I/O.
+    import httplib2
+    connection = None
+    try:
+        connection = httplib2.HTTPSConnectionWithTimeout(
+            target, port=443, timeout=timeout, proxy_info=proxy,
+            ca_certs=bundled_ca_certs(),
+            # Same TLS floor as the core (gyb.py default TLSv1_3), so a
+            # green probe cannot hide a core-only TLS failure.
+            tls_minimum_version="TLSv1_3")
+        connection.connect()
+        return True, ""
+    except Exception as exc:  # classified, never forwarded (may hold secrets)
+        return False, _proxy_failure_reason(exc)
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def test_proxy(settings: GuiSettings, timeout: float = 8.0, *,
+               proxy_password: str = "") -> tuple[bool, str]:
+    """Probe every Google host the app needs through the proxy.
+
+    Gmail working does not prove the directory host is allowed by the
+    proxy rules, so each host is reported separately.
+    """
+    if settings.proxy_type == "none":
+        return True, "未设置应用代理，未执行代理测试。"
+    problems = _proxy_errors(settings)
+    if problems:
+        return False, "\n".join(problems)
+
+    def build_proxy(proxy_type: str):
+        from dataclasses import replace
+        return gui_proxy_info(replace(settings, proxy_type=proxy_type), proxy_password)
+
+    try:
+        proxy = build_proxy(settings.proxy_type)
+    except ValueError:
+        return False, "请检查代理主机和端口。"
+    if not proxy.isgood():
+        return False, "无法使用代理，请检查代理配置及 PySocks 组件。"
+    kind = "SOCKS5" if settings.proxy_type == "socks5" else "HTTP"
+    lines = []
+    reached = 0
+    reasons = []
+    for target, label in PROXY_TEST_HOSTS:
+        ok, reason = _proxy_connect_ok(proxy, target, timeout)
+        reached += int(ok)
+        reasons.append(reason)
+        lines.append(f"{label} {target}：可达" if ok else
+                     f"{label} {target}：不可达（{reason}）")
+    all_ok = reached == len(PROXY_TEST_HOSTS)
+    head = f"{kind} 代理测试：" + (
+        "四个接口均连通，仅验证 TLS 连接，未检查授权。" if all_ok else
+        "部分接口不可达，请检查代理规则是否放行以下域名。" if reached else
+        "四个接口均不可达，请检查代理地址、端口、认证和网络。")
+    message = head + "\n" + "\n".join(lines)
+    if not reached and all(
+            r in _PROXY_STAGE_REASONS or r.startswith("代理拒绝连接（")
+            for r in reasons):
+        # Browser traffic working proves nothing about this port (it may
+        # ride a system proxy or TUN). If the same host:port answers the
+        # other protocol, the type selection is simply wrong: say so.
+        other = "http" if settings.proxy_type == "socks5" else "socks5"
+        other_kind = "HTTP" if other == "http" else "SOCKS5"
+        try:
+            ok, _ = _proxy_connect_ok(build_proxy(other),
+                                      PROXY_TEST_HOSTS[0][0],
+                                      min(timeout, 5.0))
+        except Exception:
+            ok = False
+        if ok:
+            message += (f"\n同一地址端口用 {other_kind} 能连通，"
+                        f"这个端口实际是 {other_kind} 代理，"
+                        f"请把代理类型改成 {other_kind} 再测。")
+    return all_ok, message
 
 
 # --------------------------------------------------------------------------
 # Progress parsing
 # --------------------------------------------------------------------------
+
+def batch_quota_text(settings: GuiSettings, jobs: list[dict]) -> tuple[str, str]:
+    """Show configuration until a worker reports its independent quota window."""
+    running = [j for j in jobs if j["status"] == "running"]
+    reported = [j for j in running if j.get("remaining_units") is not None
+                and j.get("limit") is not None]
+    profile = QUOTA_PROFILE_TITLES[settings.quota_profile]
+    scope = "配置值"
+    limit = f"{settings.quota_limit:,}"
+    target = f"{settings.quota_target_percent}%"
+    adaptive = "开" if settings.adaptive_quota else "关"
+    usage = "每个邮箱独立限速"
+    if running:
+        usage = f"运行中 {len(running)} 箱 · 各箱独立限速，等待上报剩余配额"
+    if reported:
+        scope = "实时" if len(reported) == len(running) else f"已上报 {len(reported)} 箱"
+        limits = {j["limit"] for j in reported}
+        limit = f"{min(limits):,}" if len(limits) == 1 else f"{min(limits):,}–{max(limits):,}"
+        targets = {j["target_percent"] for j in reported}
+        target = f"{min(targets)}%" if len(targets) == 1 else f"{min(targets)}%–{max(targets)}%"
+        adaptive = "、".join(sorted({"开" if j["adaptive"] else "关" for j in reported}))
+        remaining = sum(j["remaining_units"] for j in reported)
+        total = "合计" if len(reported) == len(running) else "仅已上报邮箱合计"
+        usage = f"运行中 {len(running)} 箱 · {total}剩余 {remaining:,} 单位/分钟（各箱独立限速）"
+    return (f"{scope} · {profile} · 每邮箱上限 {limit} 单位/分钟 · 目标利用率 {target} · 自适应{adaptive}",
+            usage)
+
 
 @dataclass
 class QuotaStatus:
@@ -590,6 +899,7 @@ class QuotaStatus:
     limit: int = 6000
     target_limit: int = 4800
     target_percent: int = 80
+    adaptive: bool = True
     percent: float = 0.0
     remaining_units: int = 6000
     remaining_messages: int = 100
@@ -604,7 +914,7 @@ class QuotaStatus:
         return self.state in ("waiting", "rate_limited") and self.wait_seconds > 0
 
 
-def parse_status_line(line: str) -> QuotaStatus | None:
+def parse_status_line(line: str, previous: QuotaStatus | None = None) -> QuotaStatus | None:
     """Parse a core ``GYB-STATUS {...}`` line; None if not a status line."""
     text = (line or "").strip()
     if not text.startswith("GYB-STATUS "):
@@ -615,7 +925,8 @@ def parse_status_line(line: str) -> QuotaStatus | None:
         return None
     if not isinstance(data, dict) or data.get("type") not in ("quota", "retry"):
         return None
-    status = QuotaStatus()
+    # Retry countdowns and daily-limit events contain only a partial snapshot.
+    status = QuotaStatus(**vars(previous)) if previous else QuotaStatus()
     for key in QuotaStatus.__dataclass_fields__:  # type: ignore[attr-defined]
         if key in data:
             setattr(status, key, data[key])
@@ -636,6 +947,13 @@ class Progress:
     count_result: int | None = None
     quota: QuotaStatus = field(default_factory=QuotaStatus)
     failed: int = 0
+    sync_mode: str = ""
+    added: int = 0
+
+    @property
+    def sync_text(self) -> str:
+        mode = {"full": "全量", "incremental": "增量"}.get(self.sync_mode)
+        return f"{mode}同步 · 新增 {self.added:,} 封" if mode else ""
 
     @property
     def exported(self) -> int:
@@ -676,19 +994,8 @@ _PATTERNS = [
 def parse_progress_line(line: str, progress: Progress) -> bool:
     """Update ``progress`` from one core output line; True if it matched."""
     text = line.strip()
-    quota = parse_status_line(text)
+    quota = parse_status_line(text, progress.quota)
     if quota is not None:
-        # Retry lines carry no usage numbers; keep last known usage.
-        if quota.limit and quota.used_window == 0 and \
-                quota.state == "rate_limited" and progress.quota.used_window:
-            quota.used_window = progress.quota.used_window
-            quota.percent = progress.quota.percent
-            quota.remaining_units = progress.quota.remaining_units
-            quota.remaining_messages = progress.quota.remaining_messages
-            quota.total_units = progress.quota.total_units
-            quota.total_calls = progress.quota.total_calls
-            quota.limit = progress.quota.limit
-            quota.target_limit = progress.quota.target_limit
         progress.quota = quota
         return True
     if text.startswith("GYB-STATUS "):
@@ -696,6 +1003,21 @@ def parse_progress_line(line: str, progress: Progress) -> bool:
             data = json.loads(text[len("GYB-STATUS "):])
         except ValueError:
             data = {}
+        if isinstance(data, dict) and data.get("type") == "sync":
+            if (data.get("mode") not in ("full", "incremental")
+                    or any(type(data[k]) is not int or data[k] < 0
+                           for k in ("added", "failed", "total", "already", "downloaded") if k in data)):
+                return False
+            progress.sync_mode = data["mode"]
+            progress.added = data.get("added", 0)
+            progress.failed = data.get("failed", 0)
+            # History may include chats. Final counts exclude filtered UIDs.
+            if "total" in data:
+                progress.total = data["total"]
+                progress.already = data.get("already", progress.already)
+                progress.backed_up = data.get("downloaded", progress.backed_up)
+                progress.to_backup = max(0, progress.total - progress.already)
+            return True
         if isinstance(data, dict) and data.get("type") == "incomplete":
             progress.failed = int(data.get("failed", 0))
             if data.get("total"):
@@ -812,7 +1134,7 @@ class ExportState:
                                "rate_limited", "failed")
 
     def reconcile_text(self) -> str:
-        if not self.total:
+        if not self.total and self.status != "completed":
             return f"已导出 {self.exported} 封（总数待统计）"
         text = (f"共 {self.total} 封，已导出 {self.exported} 封"
                 f"（跳过已导出 {self.already_exported} 封，"
@@ -850,7 +1172,25 @@ def load_export_state(folder: str | Path) -> ExportState | None:
             export_state_path(folder).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return ExportState.from_dict(data)
+    if not isinstance(data, dict) or not isinstance(data.get("email"), str):
+        return None
+    state = ExportState.from_dict(data)
+    if any(type(n) is not int or n < 0 for n in (
+            state.total, state.exported, state.already_exported, state.downloaded, state.failed)):
+        return None
+    return state
+
+
+def clear_export_state(folder: str | Path) -> bool:
+    """Remove the unfinished-task marker (cancel). Exported EML and the
+    core DB stay, so a later export still skips saved messages."""
+    if not folder:
+        return False
+    try:
+        export_state_path(folder).unlink()
+        return True
+    except OSError:
+        return False
 
 
 def save_export_state(folder: str | Path, state: ExportState) -> Path | None:
@@ -863,10 +1203,14 @@ def save_export_state(folder: str | Path, state: ExportState) -> Path | None:
     path = export_state_path(folder)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state.to_dict(), ensure_ascii=False,
-                                  indent=2), encoding="utf-8")
-        tmp.replace(path)
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                          delete=False)
+        try:
+            with tmp:
+                json.dump(state.to_dict(), tmp, ensure_ascii=False, indent=2)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     except OSError:
         return None
     return path
@@ -914,8 +1258,59 @@ def classify_error(
     def has(*needles: str) -> bool:
         return any(n.lower() in low for n in needles)
 
+    if has("backup folder should only be used"):
+        return ClassifiedError("folder_mismatch", "保存目录属于其他邮箱",
+                               "请切换到该邮箱对应的目录，或选择空目录后再导出。")
+    if has("database schema"):
+        return ClassifiedError("database_version", "备份数据库版本不兼容",
+                               "请核对备份目录和核心版本，保留原目录并选择兼容版本。")
+    if exit_code == 24 or has("[login_storage]"):
+        return ClassifiedError(
+            "login_storage", "无法安全保存登录",
+            "桌面网页登录依赖 Windows DPAPI。请确认使用 Windows，且当前账号可写入配置目录。",
+            ["open_settings"])
+    if has("[login_refresh]"):
+        # Surface only whitelisted transport categories from the core
+        # line, never arbitrary output text.
+        reason = next((r for r in (
+            "登录授权范围与当前版本不匹配，请重新授权",
+            "OAuth 客户端被拒绝，请重新授权",
+            "Google 要求重新验证身份，请重新授权",
+            "Google 登录服务暂时不可用",
+            "Google 拒绝刷新登录，请重新授权",
+            "登录已失效，请重新授权",
+            "对端未返回响应即断开", "响应读取不完整", "HTTP 响应格式异常",
+            "连接被本机或网络中止", "请求发送时连接已断开",
+            "连不上代理端口", "连接超时", "TLS 证书验证失败", "TLS 握手失败",
+            "本地证书文件缺失", "登录服务暂时不可用", "网络连接失败",
+        ) if r in text), "")
+        connect = re.search(r"代理拒绝连接（CONNECT [1-5][0-9]{2}）", text)
+        if connect:
+            reason = connect.group(0)
+        elif not reason and "代理拒绝连接" in text:
+            reason = "代理拒绝连接"
+        detail = f"（{reason}）" if reason else ""
+        return ClassifiedError(
+            "login_refresh", "暂时无法刷新登录",
+            f"失败原因{detail}。请检查网络和代理能否访问 "
+            "oauth2.googleapis.com，稍后重试。已保存的登录仍保留。",
+            ["open_settings"])
+    if has("[login_required]") or exit_code == 23:
+        if mode == MODE_PERSONAL:
+            return ClassifiedError("login_required", "需要登录个人账号",
+                                   "请到「账号与授权」页授权该邮箱后重试。", ["open_auth_page"])
+        return ClassifiedError(
+            "login_required",
+            "尚未登录或登录已失效",
+            "单箱、组织清单与批量共用同一份登录。请到「账号与授权」页"
+            "点「前往 Google 授权」登录一次，再回来重试。",
+            ["open_auth_page"],
+            [],
+        )
     if has("signjwt", "iam.serviceaccounts.signjwt",
-           "service account token creator", "iam.serviceaccounttokencreator"):
+           "service account token creator", "iam.serviceaccounttokencreator") or (
+            mode == MODE_KEYLESS and has("permission_denied")
+            and not has("gmail 拒绝访问", "access denied", "gmail.googleapis.com")):
         values = []
         if service_account_email:
             values.append(("服务账号", service_account_email))
@@ -923,16 +1318,13 @@ def classify_error(
                                       "（角色：Service Account Token Creator）"))
         return ClassifiedError(
             "signjwt_missing",
-            "缺少无密钥模拟权限",
-            "当前登录的操作者账号没有对该服务账号的 "
-            "iam.serviceAccounts.signJwt 权限，界面无法自行授予。"
-            "请管理员在 Google Cloud IAM 中把该权限（或 Service Account "
-            "Token Creator 角色）授予操作者账号，且只授到这一个服务账号上，"
-            "然后重新授权。",
+            "服务账号签名失败",
+            "请检查是否已启用 IAM Service Account Credentials API，"
+            "并确认操作者对目标服务账号拥有 iam.serviceAccounts.signJwt 权限。",
             ["open_iam_console", "reauthorize"],
             values,
         )
-    if has("unauthorized_client", "client is unauthorized to retrieve access tokens",
+    if has("[dwd_not_authorized]", "unauthorized_client", "client is unauthorized to retrieve access tokens",
            "domain-wide delegation", "some scopes failed", "not authorized to access"):
         values = []
         if service_account_client_id:
@@ -944,14 +1336,12 @@ def classify_error(
         return ClassifiedError(
             "dwd_not_authorized",
             "域名级委派未授权",
-            "Google Workspace 尚未为该服务账号授权域名级委派（DWD），"
-            "界面无法自行完成这一步。请超级管理员在管理控制台的"
-            "「域名级委派」中添加下面的客户端 ID 与范围，"
-            "授权生效可能需要几分钟，然后重新检查。",
+            "请超级管理员在管理控制台的「域名级委派」中核对服务账号的数字唯一 ID 和授权范围。"
+            "若刚完成配置，请稍后再试。",
             ["open_admin_console", "reauthorize"],
             values,
         )
-    if has("insufficientpermissions", "insufficient authentication scopes",
+    if has("[insufficient_scope]", "insufficientpermissions", "insufficient authentication scopes",
            "insufficient permission", "request had insufficient"):
         if mode == MODE_PERSONAL:
             return ClassifiedError(
@@ -971,7 +1361,15 @@ def classify_error(
     if has("mailbox or backup folder already in use"):
         return ClassifiedError("busy", "邮箱或目录正在使用",
                                "请等待其他任务结束后再启动。")
-    if has("no refresh token issued", "authentication token error",
+    if has("[mailbox_unavailable]") or (
+            mode != MODE_PERSONAL and has("invalid_grant") and
+            has("invalid email", "invalid user", "suspended", "disabled", "deleted")):
+        return ClassifiedError(
+            "mailbox_unavailable", "无法访问目标邮箱",
+            "请检查目标邮箱是否存在、是否已停用，以及是否已为该用户开通 Gmail。",
+            ["open_auth_page"],
+        )
+    if has("[token_expired]", "no refresh token issued", "authentication token error",
            "invalid_grant", "token has been expired or revoked",
            "refresherror", "invalid credentials", "credentials are invalid"):
         if mode == MODE_SERVICE_ACCOUNT:
@@ -985,9 +1383,8 @@ def classify_error(
             )
         return ClassifiedError(
             "token_expired", "登录授权已过期",
-            "保存的 Google 授权已过期或被撤销。点击「重新授权」，"
-            "在系统浏览器中重新登录并确认即可，导出会从断点继续。",
-            ["reauthorize"],
+            "请到「账号与授权」页重新授权，完成后返回任务页重试。",
+            ["open_auth_page"] if mode == MODE_KEYLESS else ["reauthorize"],
         )
     if has("access_denied", "user denied", "the user has denied"):
         return ClassifiedError(
@@ -1032,9 +1429,8 @@ def classify_error(
         )
     if exit_code == 20 or has("backup incomplete"):
         return ClassifiedError(
-            "incomplete", "导出未完全完成",
-            "有部分邮件多次重试后仍失败，已导出的都保存在本地。"
-            "点「继续导出」只会补导未完成的邮件。",
+            "incomplete", "导出未完成",
+            "部分邮件未能导出或核对。已保存的邮件会保留，请检查运行日志后点「继续导出」。",
             [],
         )
     if has("ratelimitexceeded", "userratelimitexceeded", "quota exceeded",
@@ -1044,6 +1440,20 @@ def classify_error(
             "Gmail 接口暂时限流。稍等几分钟后重新开始导出即可，"
             "已导出的邮件不会重复下载。",
             [],
+        )
+    # A 403 may also be a quota response. Check the specific reasons first.
+    if (exit_code == 403 or re.search(r"(?im)^\s*(?:HTTP\s+)?403\b", text)
+            or has("[delegation_failed]", "[gmail_forbidden]", "access denied 403", "access denied (403)")):
+        if mode == MODE_PERSONAL:
+            return ClassifiedError(
+                "gmail_forbidden", "Gmail 拒绝访问",
+                "请检查邮箱状态并重新授权读取邮件。", ["reauthorize"],
+            )
+        return ClassifiedError(
+            "gmail_forbidden", "Gmail 拒绝访问",
+            "请确认目标邮箱已开通 Gmail，并请超级管理员核对服务账号的域名级委派范围。",
+            ["open_admin_console", "reauthorize"],
+            [("需要授权的范围", READONLY_SCOPE if mode == MODE_KEYLESS else SERVICE_ACCOUNT_SCOPE)],
         )
     if has("servernotfound", "unable to find the server", "connection refused",
            "connection timed out", "timed out", "proxy", "name or service not known",
@@ -1057,9 +1467,8 @@ def classify_error(
         )
     return ClassifiedError(
         "unknown", "操作未完成",
-        f"核心程序退出（退出码 {exit_code}）。详细原文已保留在「日志」页，"
-        "可导出日志排查；常见原因是授权或网络问题，可先重新授权再试。",
-        ["reauthorize"],
+        f"核心程序退出（退出码 {exit_code}）。请查看「运行日志」中的诊断信息。",
+        [],
     )
 
 
@@ -1069,6 +1478,8 @@ def read_sa_public_info(path: str) -> dict[str, str]:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     return {
         "client_id": str(data.get("client_id", "")),
         "client_email": str(data.get("client_email", "")),
@@ -1077,8 +1488,8 @@ def read_sa_public_info(path: str) -> dict[str, str]:
 
 
 def default_backup_folder(email: str) -> str:
-    base = Path.home() / "GYB-GMail-Backup"
-    if email.strip():
+    base = Path.home() / "MailVault-Backup"
+    if EMAIL_RE.fullmatch(email.strip()):
         return str(base / email.strip())
     return str(base)
 

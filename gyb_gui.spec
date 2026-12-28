@@ -1,7 +1,7 @@
 # -*- mode: python -*-
-"""PyInstaller spec for the GYB desktop GUI.
+"""PyInstaller spec for the MailVault desktop GUI.
 
-Build on Windows (produces dist/GYB-Backup.exe):
+Build on Windows (produces dist/MailVault.exe):
     pip install -r requirements.txt -r requirements-gui.txt pyinstaller
     pyinstaller gyb_gui.spec
 
@@ -28,13 +28,31 @@ with open("version_info.txt.in", encoding="utf-8") as f:
     version_info = f.read()
 version_info = version_info.replace("{VERSION}", version).replace(
     "{VERSION_TUPLE}", str(version_tuple))
+version_info = version_info.replace("'gyb.exe'", "'MailVault.exe'").replace(
+    "'GYB'", "'MailVault'")
 with open("version_info.txt", "w", encoding="utf-8") as f:
     f.write(version_info)
 
-datas = [("cacerts.pem", ".")]
+for _asset in ("assets/mailvault.ico", "assets/mailvault-icon-modern-1.svg"):
+    if not os.path.isfile(_asset):
+        raise RuntimeError(f"brand asset {_asset} missing; refusing to build")
+datas = [("cacerts.pem", "."),
+         # Brand mark loaded at runtime for the window/sidebar icon;
+         # assets/mailvault.ico (same artwork) is the exe icon below.
+         ("assets/mailvault-icon-modern-1.svg", "assets")]
 # Batch workers build isolated clients using only these two discovery docs.
 datas += collect_data_files("googleapiclient.discovery_cache", includes=[
     "documents/admin.directory_v1.json", "documents/gmail.v1.json"])
+# Defense in depth for TLS: tools/hooks disables the certifi/httplib2
+# data hooks (the app ships its own cacerts.pem and passes it
+# explicitly), but any library path that still resolves httplib2's
+# default CA_CERTS or certifi.where() must find a real file in the exe
+# instead of dying with FileNotFoundError at handshake construction.
+for _pkg in ("certifi", "httplib2"):
+    _collected = collect_data_files(_pkg)
+    if not _collected:
+        raise RuntimeError(f"CA data for {_pkg} not collected; refusing to build")
+    datas += _collected
 if os.path.isfile("embedded_client_secrets.json"):
     datas.append(("embedded_client_secrets.json", "."))
 
@@ -43,7 +61,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=["socks", "gyb", "gyb_gui_logic", "gyb_ui_theme", "gyb_batch_gui", "gyb_directory_gui", "PySide6.QtSvg"],
+    hiddenimports=["socks", "gyb", "gyb_gui_logic", "gyb_ui_theme", "gyb_batch_gui", "gyb_directory_gui", "gyb_history", "gyb_remember", "gyb_organize", "PySide6.QtSvg"],
     hookspath=["tools/hooks"],
     hooksconfig={},
     runtime_hooks=[],
@@ -57,7 +75,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="GYB-Backup",
+    name="MailVault",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -68,6 +86,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon="assets/mailvault.ico" if sys.platform.startswith("win") else None,
     manifest="gyb.exe.manifest" if sys.platform.startswith("win") else None,
     version="version_info.txt" if sys.platform.startswith("win") else None,
 )

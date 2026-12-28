@@ -7,16 +7,20 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, Signal
 from PySide6.QtWidgets import QMessageBox
 
 import gyb_gui_logic as logic
-from gyb_batch import Batch, STATE_FILENAME
+from gyb_batch import (
+    Batch, RECHECK_HINT, RECOVERY_HINTS, STATE_FILENAME, backup_count, recovery_issue,
+)
 from gyb_directory import valid_email
 
 
 class BatchController(QObject):
     inspected = Signal(int, object, str, bool)
+    previewed = Signal(int, str, object)
+    removed = Signal(int, object, str)
 
     def __init__(self, window):
         super().__init__(window)
@@ -28,10 +32,10 @@ class BatchController(QObject):
         self.authorized = False
         self.buffer = bytearray()
         self.revision = 0
+        self.inspected_folder = ""
+        self.preview_revision = 0
+        self.editing = False
         self.stopping = False
-        self.kill_timer = QTimer(self)
-        self.kill_timer.setSingleShot(True)
-        self.kill_timer.timeout.connect(self._force_stop)
         self.directory.fetch.connect(self.fetch)
         self.directory.cancel.connect(lambda: self.stop("cancelled"))
         self.directory.selected.connect(self.add_emails)
@@ -42,6 +46,10 @@ class BatchController(QObject):
         self.page.reauth.connect(lambda: self.resume(self.page.folder(), False))
         self.page.report.connect(self.report)
         self.page.folder_changed.connect(self.inspect)
+        self.page.draft_changed.connect(self.preview)
+        self.previewed.connect(self._on_previewed)
+        self.page.remove.connect(self.remove)
+        self.removed.connect(self._on_removed)
         self.inspected.connect(self._on_inspected)
 
     def add_emails(self, emails):
@@ -50,45 +58,121 @@ class BatchController(QObject):
 
     def inspect(self, folder, startup=False):
         self.revision += 1
+        self.preview_revision += 1
+        self.inspected_folder = folder
         revision = self.revision
-        self.page.set_batch(None)
         root = Path(folder).expanduser()
-        if not folder or not (root / STATE_FILENAME).is_file():
+        issue = recovery_issue(root) if folder else ""
+        self.page.set_batch(None, issue)
+        if not folder or issue:
             return
         self.page.set_status("正在核验上次的批次和邮件数据库…")
 
         def load():
             try:
                 batch = Batch.load(root)
-                data, error = batch.to_dict() if batch else None, ""
+                # The drive can disappear while checking thousands of EMLs.
+                error = recovery_issue(root) or ("" if batch else "missing_state")
+                data = batch.to_dict() if batch and not error else None
             except (ValueError, OSError):
-                data, error = None, "无法核验批次文件，请检查文件和目录权限，或选择其他目录。"
+                data, error = None, recovery_issue(root) or "unreadable"
             self.inspected.emit(revision, data, error, startup)
 
         # Hundreds of mailbox databases may live on a slow external disk.
         threading.Thread(target=load, daemon=True).start()
 
     def _on_inspected(self, revision, data, error, startup):
+        # The path can change before editingFinished starts a new inspection.
+        if revision != self.revision or self.page.folder() != self.inspected_folder:
+            return
+        self.page.set_batch(data, error)
+        if (startup and data and data["status"] not in ("cancelled", "completed")
+                and not self.active and self.window.stack.currentIndex() == 0):
+            self.window._goto_page(5)
+
+    def preview(self, folder, emails):
+        self.preview_revision += 1
+        revision = self.preview_revision
+        root = Path(folder).expanduser()
+
+        def read_counts():
+            counts = {}
+            for email in emails:
+                if revision != self.preview_revision:
+                    return
+                counts[email] = backup_count(root, email)
+            self.previewed.emit(revision, folder, counts)
+
+        threading.Thread(target=read_counts, daemon=True).start()
+
+    def _on_previewed(self, revision, folder, counts):
+        if revision == self.preview_revision:
+            self.page.set_history(folder, counts)
+
+    def remove(self, folder, email, roster):
+        if self.editing or self.active or self.window.process is not None or self.window.organizing:
+            QMessageBox.information(self.window, "任务运行中", "请先暂停或等待当前任务完成，再移除邮箱。")
+            return
+        if not folder or self.page.folder() != folder:
+            return
+        self.revision += 1
+        revision = self.revision
+        self.editing = True
+        self.page.setEnabled(False)
+        self.page.set_status("正在核验并更新批次名单…")
+        root = Path(folder).expanduser()
+
+        def update():
+            # The coordinator's lock spans load, reconciliation and atomic save.
+            try:
+                batch = Batch.remove_saved(root, email, roster)
+                data, error = batch.to_dict() if batch else None, ""
+            except SystemExit:
+                data, error = None, "无法取得批次锁。若其他窗口正在导出，请先暂停，再移除邮箱。"
+            except (OSError, ValueError, RuntimeError):
+                data, error = None, "未能移除邮箱。请重新选择原目录，核对名单、文件和写入权限。"
+            self.removed.emit(revision, data, error)
+
+        threading.Thread(target=update, daemon=True).start()
+
+    def _on_removed(self, revision, data, error):
+        self.editing = False
+        self.page.setEnabled(True)
         if revision != self.revision:
             return
-        self.page.set_batch(data)
         if error:
-            self.page.set_status(error)
-        elif data and data["status"] != "completed":
-            self.page.set_status("检测到未完成批次。继续时会跳过已核验完成的邮箱，保留已有邮件。")
-            if startup and not self.active and self.window.stack.currentIndex() == 0:
-                self.window._goto_page(5)
+            issue = recovery_issue(Path(self.page.folder()).expanduser())
+            if issue:
+                self.page.set_batch(None, issue)
+                error = RECOVERY_HINTS[issue][1]
+            else:
+                self.page.set_status(error)
+            QMessageBox.warning(self.window, "未移除邮箱", error)
+            return
+        self.page.set_batch(data)
+        if not data:
+            self.page.set_status("批次名单已清空，原邮件、整理视图和原报告已保留。添加邮箱后可开始新批次。")
+        elif not self.page.needs_recheck():
+            self.page.set_status("已移除邮箱，原文件保留。重新导出的报告按当前名单统计。")
 
     def report(self, folder, path, failed_only):
+        root = Path(folder).expanduser()
         try:
-            batch = Batch.load(Path(folder).expanduser())
+            batch = Batch.load(root)
             if batch is None:
                 raise ValueError
             batch.report(Path(path), failed_only)
         except (OSError, ValueError):
-            QMessageBox.warning(self.window, "报告未保存", "请检查批次状态文件和目标路径是否可用。")
+            issue = recovery_issue(root)
+            message = "请检查批次状态文件和目标路径是否可用。"
+            if issue:
+                self.page.set_batch(None, issue)
+                message = RECOVERY_HINTS[issue][1]
+            QMessageBox.warning(self.window, "报告未保存", message)
         else:
-            self.page.set_status("已保存到 " + path)
+            self.page.set_batch(batch.to_dict())
+            hint = RECHECK_HINT if self.page.needs_recheck() else ""
+            self.page.set_status(hint + "已保存到 " + path)
 
     def fetch(self, admin, profiles):
         if not valid_email(admin):
@@ -109,11 +193,20 @@ class BatchController(QObject):
                     parallel=parallel, precheck=precheck)
 
     def resume(self, folder, failed_only):
-        self.submit("batch", root=str(Path(folder).expanduser().resolve()), failed_only=failed_only)
+        if self.active or self.editing or not folder:
+            return
+        root = Path(folder).expanduser()
+        issue = recovery_issue(root)
+        if issue:
+            self.revision += 1
+            self.page.set_batch(None, issue)
+            QMessageBox.warning(self.window, "无法继续导出", RECOVERY_HINTS[issue][1])
+            return
+        self.submit("batch", root=str(root.resolve()), failed_only=failed_only)
 
     def submit(self, action, **options):
         w = self.window
-        if self.active or w.process is not None:
+        if self.active or self.editing or w.process is not None or w.organizing:
             QMessageBox.information(w, "任务运行中", "请先暂停或等待当前任务完成。")
             return
         settings = w._collect_settings()
@@ -122,9 +215,9 @@ class BatchController(QObject):
             w._goto_page(1)
             return
         # Directory and roster jobs do not depend on the single-mailbox form.
-        admin = settings.admin_email
-        if admin and not valid_email(admin):
-            QMessageBox.warning(w, "管理员邮箱", "请在「组织邮箱」更正管理员邮箱，或留空以自行选择登录账号。")
+        admin = settings.admin_email if action == "directory" else ""
+        if action == "directory" and not valid_email(admin):
+            QMessageBox.warning(w, "管理员邮箱", "请在「组织邮箱」更正用于读取目录的管理员邮箱。")
             w._goto_page(4)
             return
         problems = logic.validate_settings(settings, action)
@@ -132,8 +225,13 @@ class BatchController(QObject):
             QMessageBox.warning(w, "请先完善配置", "\n".join(problems))
             w._goto_page(1 if not logic.SA_EMAIL_RE.fullmatch(settings.impersonate_service_account) else 2)
             return
+        if not settings.remember_login:
+            QMessageBox.information(w, "尚未登录", "请到「账号与授权」页登录后再试。")
+            w._goto_page(1)
+            return
         if action == "batch":
             self.revision += 1
+            self.preview_revision += 1
             self.page.set_folder(options["root"])
         w._save_settings()
         self._ensure_process()
@@ -171,23 +269,28 @@ class BatchController(QObject):
         self.directory.set_busy(action == "directory")
         self.window._set_running(bool(action))
         self.window.stop_button.setEnabled(False)
-        for index in (1, 2):
-            self.window.stack.widget(index).setEnabled(not action)
+        # Keep logout reachable while locking the identity in use.
+        for widget in (*self.window.mode_radios.values(), self.window.impersonate_edit,
+                       self.window.remember_login_check, self.window.stack.widget(2)):
+            widget.setEnabled(not action)
         self.window.statusBar().showMessage(
             {"directory": "正在获取组织邮箱", "batch": "正在批量导出"}.get(action, "就绪"))
 
     def stop(self, status):
+        if not self.active or self.stopping:
+            return
+        if status == "cancelled" and self.active == "batch":
+            if QMessageBox.question(
+                    self.window, "取消整批",
+                    "确定要取消整批导出吗？已导出的邮件和批次进度都会保留。"
+                    "之后可以查看报告或继续导出。",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No) != QMessageBox.Yes:
+                return
         if self.active and not self.stopping:
             self.stopping = True
             self._send(status)
             self._status("正在停止任务并保留进度…")
-            # No kill timer here: browser login can legitimately wait
-            # minutes, and killing the core would drop the operator
-            # token. Shutdown (GUI close) still force-stops.
-
-    def _force_stop(self):
-        if self.stopping and self.process:
-            self.process.kill()
 
     def shutdown(self):
         if self.process:
@@ -204,7 +307,6 @@ class BatchController(QObject):
             self._exited()
 
     def _exited(self):
-        self.kill_timer.stop()
         self._read()
         if self.process:
             self.process.deleteLater()
@@ -212,11 +314,12 @@ class BatchController(QObject):
         self.buffer.clear()
         self.authorized = False
         if self.active:
-            if self.active == "batch":
-                self.inspect(self.page.folder())
+            was_batch = self.active == "batch"
             self._status("已停止，原有数据已保留。" if self.stopping else
                          "核心进程已中断，请检查配置后重新启动任务。")
             self._busy("")
+            if was_batch:
+                self.inspect(self.page.folder())
         self.window._refresh_auth_status()
 
     def _status(self, text):
@@ -239,29 +342,37 @@ class BatchController(QObject):
     def _event(self, payload):
         event = payload["event"]
         if event == "login":
-            self._status("请在系统浏览器中登录 Google 并授权，完成后将自动继续。")
+            self._status("尚未登录，请到「账号与授权」页授权后再试。")
         elif event == "authorized":
             self.authorized = True
+            self.window.login_expired = False
             self.window._refresh_auth_status()
         elif event == "users":
             self.directory.set_users(payload["users"])
         elif event == "profile":
             self.directory.set_profile(payload["email"], payload["messages"],
                                        payload["threads"], payload["error"])
-            self._status(f"正在查封数 {payload['count']} / {payload['total']}，失败 {payload['failed']} 个。")
+            self._status(f"正在统计邮件和会话数量，已查询 {payload['count']} / {payload['total']} 个邮箱，"
+                         f"其中 {payload['failed']} 个查询失败。")
         elif event == "state":
             self.page.set_batch(payload["batch"])
         elif event == "notice":
             self._status(payload["message"])
-            if "GiB" in payload["message"]:
+            if (payload["message"] == RECHECK_HINT or
+                    any(key in payload["message"] for key in ("GiB", "诊断", "整理视图"))):
                 self.window._log(payload["message"])
         elif event == "end":
-            self.kill_timer.stop()
             self._status(payload["message"])
             self.window._log(payload["message"])
             self.authorized = payload["authorized"]
+            if payload.get("login_required"):
+                self.window.login_expired = True
             self.window._refresh_auth_status()
             self._busy("")
-            if payload["warning"] and not self.stopping:
+            if payload.get("recovery_issue"):
+                self.page.set_batch(None, payload["recovery_issue"])
+            if payload["warning"]:
                 QMessageBox.warning(self.window, "任务提示", payload["message"])
+                if payload.get("login_required"):
+                    self.window._goto_page(1)
             self.stopping = False

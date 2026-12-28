@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="stack-base" gradientUnits="userSpaceOnUse" x1="122" y1="0" x2="860" y2="1024">
+      <stop stop-color="#07AFC7"/>
+      <stop offset=".48" stop-color="#0761AF"/>
+      <stop offset="1" stop-color="#192676"/>
+    </linearGradient>
+    <radialGradient id="stack-low" gradientUnits="userSpaceOnUse" cx="546" cy="383" r="484">
+      <stop offset=".6" stop-color="#1234A9"/>
+      <stop offset=".83" stop-color="#307CFF"/>
+      <stop offset="1" stop-color="#68CFFF"/>
+    </radialGradient>
+    <radialGradient id="stack-mid" gradientUnits="userSpaceOnUse" cx="474" cy="235" r="490">
+      <stop offset=".6" stop-color="#0479CE"/>
+      <stop offset=".84" stop-color="#10D7FA"/>
+      <stop offset="1" stop-color="#72FFF1"/>
+    </radialGradient>
+    <linearGradient id="stack-top" gradientUnits="userSpaceOnUse" x1="395" y1="211" x2="592" y2="561">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".6" stop-color="#D7FFFE"/>
+      <stop offset="1" stop-color="#8FE7FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="220" fill="url(#stack-base)"/>
+  <path fill="url(#stack-low)" d="
+    M266 567 H758 L838 609
+    C892 637 892 681 838 709 L584 843
+    C538 867 486 867 440 843 L186 709
+    C132 681 132 637 186 609 Z"/>
+  <path fill="url(#stack-mid)" d="
+    M266 417 H758 L838 459
+    C892 487 892 531 838 559 L584 693
+    C538 717 486 717 440 693 L186 559
+    C132 531 132 487 186 459 Z"/>
+  <path fill="url(#stack-top)" d="
+    M440 175 C486 151 538 151 584 175 L681 226
+    L549 296 Q512 316 475 296 L343 226 Z
+    M270 265 L436 353 C484 378 540 378 588 353
+    L754 265 L838 309 C892 337 892 381 838 409 L584 543
+    C538 567 486 567 440 543 L186 409
+    C132 381 132 337 186 309 Z"/>
+</svg>

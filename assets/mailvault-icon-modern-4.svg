@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="v-base" gradientUnits="userSpaceOnUse" x1="144" y1="0" x2="898" y2="1024">
+      <stop stop-color="#319DFF"/>
+      <stop offset=".42" stop-color="#4056F5"/>
+      <stop offset=".75" stop-color="#5631D5"/>
+      <stop offset="1" stop-color="#331B9D"/>
+    </linearGradient>
+    <radialGradient id="v-light" gradientUnits="userSpaceOnUse" cx="982" cy="178" r="742">
+      <stop stop-color="#C283FF" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#8552FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v-back" gradientUnits="userSpaceOnUse" x1="212" y1="238" x2="558" y2="674">
+      <stop stop-color="#BBFFFF"/>
+      <stop offset=".36" stop-color="#56E9FF"/>
+      <stop offset=".72" stop-color="#46B0FF"/>
+      <stop offset="1" stop-color="#284BE3"/>
+    </linearGradient>
+    <linearGradient id="v-front" gradientUnits="userSpaceOnUse" x1="761" y1="232" x2="519" y2="774">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".45" stop-color="#F7F7FF"/>
+      <stop offset="1" stop-color="#D1CAFF"/>
+    </linearGradient>
+    <linearGradient id="v-fold" gradientUnits="userSpaceOnUse" x1="536" y1="540" x2="478" y2="837">
+      <stop stop-color="#6887FF"/>
+      <stop offset=".55" stop-color="#98ACFF"/>
+      <stop offset="1" stop-color="#C8BEFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="220" fill="url(#v-base)"/>
+  <rect width="1024" height="1024" rx="220" fill="url(#v-light)"/>
+  <path fill="url(#v-back)" d="
+    M188 220 L320 262 Q380 281 409 339
+    L559 639 L379 719 L152 265 Q120 198 188 220 Z"/>
+  <path fill="url(#v-fold)" d="
+    M372 705 C412 717 452 665 470 629 L544 481
+    L637 735 L622 765 C574 861 450 861 402 765 Z"/>
+  <path fill="url(#v-front)" d="
+    M512 545 L615 339 Q644 281 704 262 L836 220
+    Q904 198 872 265 L622 765 Z"/>
+</svg>

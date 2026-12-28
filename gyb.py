@@ -44,7 +44,8 @@ thread_msgid_map = {}
 mbox_extensions = ['mbx', 'mbox', 'eml']
 
 import argparse
-from contextlib import contextmanager, ExitStack
+import errno
+from contextlib import ExitStack
 from email.utils import parsedate_to_datetime
 import tempfile
 from csv import DictReader
@@ -76,6 +77,24 @@ from email.utils import (format_datetime,
 import hashlib
 import re
 import string
+
+
+def configure_utf8_stdio():
+  """Force UTF-8 on std streams.
+
+  The frozen GUI re-invokes this module's main() directly, bypassing the
+  __main__ block, and windowed Windows builds otherwise inherit the cp936
+  locale encoding while the GUI decodes the pipe as UTF-8 (mojibake).
+  PYTHONIOENCODING alone proved unreliable in the frozen build.
+  """
+  for name in ('stdin', 'stdout', 'stderr'):
+    stream = getattr(sys, name, None)
+    reconfigure = getattr(stream, 'reconfigure', None)
+    if reconfigure is not None:
+      try:
+        reconfigure(encoding='utf-8', errors='backslashreplace')
+      except (ValueError, OSError):
+        pass
 from itertools import islice, chain
 import base64
 import json
@@ -112,6 +131,9 @@ from googleapiclient.http import MediaIoBaseUpload, BatchHttpRequest
 import googleapiclient.errors
 
 import fmbox
+import gyb_history
+from gyb_lock import directory_lock, export_lock
+import gyb_remember as remember
 import labellang
 
 def getGYBVersion(divider="\n"):
@@ -154,7 +176,8 @@ def SetupOptionParser(argv):
     help='Full email address of user or group to act against')
   action_choices = ['backup','backup-chat', 'restore', 'restore-group', 'restore-mbox',
     'count', 'purge', 'purge-labels', 'print-labels', 'estimate', 'quota', 'reindex', 'revoke',
-    'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label']
+    'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label',
+    'authorize-operator']
   parser.add_argument('--action',
     choices=action_choices,
     dest='action',
@@ -237,8 +260,11 @@ Account to authenticate.')
     dest='quota_target_percent',
     type=int,
     default=80,
-    help='Optional: Proactively throttle to this percent of the quota '
-         'limit (1-100, default 80) instead of hitting rate-limit errors.')
+    help='Initial quota utilization in percent (1-100, default 80).')
+  parser.add_argument('--no-adaptive-quota',
+    dest='adaptive_quota', action='store_false',
+    help='Keep quota utilization fixed at --quota-target-percent. '
+         'Backup and count otherwise adapt to Gmail rate limits.')
   parser.add_argument('--noresume', 
     action='store_true',
     help='Optional: On restores, start from beginning. Default is to resume \
@@ -314,6 +340,15 @@ where last restore left off.')
     help='Create a Gmail-only service account without downloading a key.')
   parser.add_argument('--impersonate-service-account', metavar='SERVICE_ACCOUNT_EMAIL',
     help='Use interactive Cloud login and IAM signJwt for read-only count or backup.')
+  parser.add_argument('--organize-view', metavar='VIEW_ROOT', default=None,
+    help='After a successful backup, sync a readable organized view '
+         '(<VIEW_ROOT>/<email>/<label>/<date_subject_id>.eml) using hard '
+         'links where possible. Original layout is untouched.')
+  parser.add_argument('--require-remembered-login', action='store_true',
+    help='Reuse stored credentials only. Never open a browser for this task.')
+  parser.add_argument('--remember-operator-login', action='store_true',
+    help='Reuse/store the operator login encrypted (Windows DPAPI) in the '
+         'config folder for keyless access; off by default for the CLI.')
   args = parser.parse_args(argv)
   if not 1 <= args.quota_target_percent <= 100:
     parser.error('--quota-target-percent must be between 1 and 100')
@@ -332,8 +367,12 @@ where last restore left off.')
       parser.error('Quota target too low for a single request (need %d units)' % cost)
   if args.keyless_project and args.action != 'create-project':
     parser.error('--keyless-project requires --action create-project')
+  if args.action == 'authorize-operator' and not (
+      args.impersonate_service_account and args.remember_operator_login
+      and not args.require_remembered_login):
+    parser.error('Operator login requires a service account and --remember-operator-login')
   if args.impersonate_service_account is not None:
-    if args.action not in ('count', 'backup') or args.use_admin:
+    if args.action not in ('count', 'backup', 'authorize-operator') or args.use_admin:
       parser.error('Keyless access supports count and backup for --email only')
     if not re.fullmatch(r'[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com',
                         args.impersonate_service_account):
@@ -363,6 +402,7 @@ _NEW_QUOTA_COSTS = {
   "gmail.users.messages.import": 25,
   "gmail.users.messages.insert": 25,
   "gmail.users.messages.list": 5,
+  "gmail.users.history.list": 2,
   "gmail.users.getProfile": 1,
 }
 _LEGACY_QUOTA_COSTS = dict(
@@ -382,9 +422,12 @@ GOOGLEQUOTAS = _LEGACY_QUOTA_COSTS
 # Structured status lines for the GUI (also readable on the CLI), e.g.
 # GYB-STATUS {"type": "quota", "used_window": 4320, "limit": 6000, ...}
 STATUS_PREFIX = "GYB-STATUS "
+_backup_status = None
 
 
 def emit_status(payload):
+  if _backup_status:
+    _backup_status(payload)
   try:
     print(STATUS_PREFIX + json.dumps(payload, ensure_ascii=False),
           flush=True)
@@ -402,6 +445,60 @@ def quota_cost(method_id, request=None, profile="new"):
   return costs.get(method_id)
 
 
+def quota_window_path(config_dir, mailbox):
+  """Per-mailbox quota window file (one writer per mailbox, no clobbering
+  between parallel batch workers sharing a config directory)."""
+  key = hashlib.sha256((mailbox or '').strip().casefold().encode('utf-8'))
+  return os.path.join(config_dir, 'quota-window', key.hexdigest() + '.json')
+
+
+def _load_quota_window(path, wall_now, mailbox=None):
+  """[(epoch, units)] from the last 60s; corrupt/missing degrades to []."""
+  try:
+    with open(path, encoding='utf-8') as handle:
+      data = json.load(handle)
+    if not isinstance(data, dict) or not isinstance(data.get('entries'), list):
+      return []
+    # Older files included an address. New files use just the hashed key.
+    if mailbox and 'mailbox' in data and (
+        not isinstance(data['mailbox'], str) or
+        data['mailbox'].strip().casefold() != mailbox.strip().casefold()):
+      return []
+    entries = []
+    for entry in data['entries']:
+      if not isinstance(entry, list) or len(entry) != 2:
+        continue
+      ts, units = entry
+      if (type(ts) in (int, float) and wall_now - 60.0 < ts <= wall_now + 5.0
+          and type(units) is int and 0 < units <= sys.maxsize):
+        entries.append((min(ts, wall_now), units))
+    entries.sort(key=lambda entry: entry[0])
+    return entries
+  except (OSError, ValueError, RecursionError):
+    return []
+
+
+def _save_quota_window(path, entries):
+  """Atomic replace; failures are silent (accounting must never break export)."""
+  tmp = None
+  try:
+    folder = os.path.dirname(path) or '.'
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder,
+                                     delete=False) as handle:
+      tmp = handle.name
+      handle.write(json.dumps({'entries': entries}))
+      handle.flush()
+      os.fsync(handle.fileno())
+    os.replace(tmp, path)
+  except OSError:
+    if tmp:
+      try:
+        os.unlink(tmp)
+      except OSError:
+        pass
+
+
 class QuotaLimiter:
   """Sliding-window (60s) proactive limiter with usage statistics.
 
@@ -411,7 +508,9 @@ class QuotaLimiter:
   """
 
   def __init__(self, profile="new", units_per_minute=None,
-               target_percent=80, clock=None, sleep=None, emit=None):
+               target_percent=80, clock=None, sleep=None, emit=None,
+               adaptive=True, minimum_cost=None, persist_path=None,
+               mailbox=None, wall_clock=None):
     if profile not in QUOTA_PROFILES:
       profile = "new"
     self.profile = profile
@@ -419,20 +518,53 @@ class QuotaLimiter:
                      QUOTA_PROFILES[profile]["units_per_minute"])
     self.target_percent = max(1, min(100, int(target_percent)))
     self.target_limit = max(1, int(self.limit * self.target_percent / 100))
+    self.adaptive = adaptive
+    # Keep at least half the starting rate, and always fit one request.
+    # The parser checks the initial target for both backup and count.
+    if minimum_cost is None:
+      minimum_cost = quota_cost("gmail.users.messages.get", profile=profile)
+    self._floor = min(self.target_percent, max(
+        self.target_percent // 2, (minimum_cost * 100 + self.limit - 1) // self.limit))
+    self._success_since = None
+    self._successes = 0
     self.clock = clock or time.monotonic
     self.sleep = sleep or time.sleep
     self.emit = emit if emit is not None else emit_status
     self._window = []          # [(timestamp, units), ...] last 60 seconds
+    self.persist_path = persist_path
+    self.wall_clock = wall_clock or time.time
+    self._next_send = 0.0
+    if persist_path:
+      # Reload the unexpired tail of the previous process's window so the
+      # GUI remaining-quota display (and pacing) is continuous across the
+      # short-lived single-mailbox core processes.
+      now = self.clock()
+      wall_now = self.wall_clock()
+      for ts, units in _load_quota_window(persist_path, wall_now, mailbox):
+        self._window.append((now - (wall_now - ts), units))
+      if self._window:
+        last_ts, last_units = self._window[-1]
+        # A lower target on restart cannot extend an expired charge.
+        self._next_send = last_ts + min(60.0, last_units * 60.0 / self.target_limit)
     self.total_units = 0
     self.total_calls = 0
     self.waiting_seconds = 0.0
     self._last_emit = 0.0
-    self._next_send = 0.0
     self.lock = threading.Lock()
 
   def _prune(self, now):
     cutoff = now - 60.0
     self._window = [(t, u) for t, u in self._window if t > cutoff]
+
+  def _persist(self, now):
+    if not self.persist_path:
+      return
+    # Record each charge before the HTTP request while the mailbox lock is
+    # held. A killed worker skips atexit, and a late flush could overwrite
+    # a replacement worker's newer window after the lock is released.
+    wall_now = self.wall_clock()
+    entries = [(wall_now - (now - ts), units) for ts, units in self._window]
+    _save_quota_window(self.persist_path, entries)
 
   def used_window(self, now=None):
     now = self.clock() if now is None else now
@@ -448,6 +580,7 @@ class QuotaLimiter:
       "used_window": used, "limit": self.limit,
       "target_limit": self.target_limit,
       "target_percent": self.target_percent,
+      "adaptive": self.adaptive,
       "percent": round(used * 100.0 / self.limit, 1) if self.limit else 0,
       "remaining_units": remaining,
       "remaining_messages": remaining // get_cost,
@@ -461,6 +594,32 @@ class QuotaLimiter:
     if force or now - self._last_emit >= 5.0:
       self._last_emit = now
       self.emit(self.snapshot(state, wait_seconds))
+
+  def record_result(self, success, rate_limited=False):
+    """One AIMD observation per HTTP exchange. Retry delays belong to _backoff."""
+    if not self.adaptive:
+      return
+    with self.lock:
+      if rate_limited:
+        target = max(self._floor, self.target_percent * 3 // 4)
+      elif success:
+        now = self.clock()
+        if self._success_since is None:
+          self._success_since = now
+        self._successes += 1
+        # Require sustained success, even for very large batches.
+        if self._successes < 3 or now - self._success_since < 60:
+          return
+        target = min(100, self.target_percent + 2)
+      else:
+        target = self.target_percent
+      self._success_since = None
+      self._successes = 0
+      if target == self.target_percent:
+        return
+      self.target_percent = target
+      self.target_limit = max(1, self.limit * target // 100)
+    self._maybe_emit(force=True)
 
   def acquire(self, cost, calls=1):
     """Record cost, waiting proactively if it would exceed the target."""
@@ -481,6 +640,7 @@ class QuotaLimiter:
           self.total_units += cost
           self.total_calls += calls
           self.waiting_seconds = 0.0
+          self._persist(now)
           break
         # Seconds until enough of the window expires to fit this cost.
         excess = used + cost - self.target_limit
@@ -513,16 +673,27 @@ def get_quota_limiter():
   """Limiter configured from CLI options (created lazily, once)."""
   global _quota_limiter
   if _quota_limiter is None:
-    profile = getattr(options, "quota_profile", "new") \
-      if "options" in globals() else "new"
-    units = getattr(options, "quota_units_per_minute", 0) \
-      if "options" in globals() else 0
-    target = getattr(options, "quota_target_percent", 80) \
-      if "options" in globals() else 80
+    opts = globals().get("options")
+    profile = getattr(opts, "quota_profile", "new")
+    units = getattr(opts, "quota_units_per_minute", 0)
+    target = getattr(opts, "quota_target_percent", 80)
+    action = getattr(opts, "action", None)
+    # Only these actions hold the per-mailbox export_lock in main().
+    exporting = action in ("backup", "count")
+    mailbox = getattr(opts, "email", None)
+    config_dir = getattr(opts, "config_folder", None)
     _quota_limiter = QuotaLimiter(
       profile=profile,
       units_per_minute=units if profile == "custom" and units else None,
-      target_percent=target)
+      target_percent=target,
+      adaptive=exporting and getattr(opts, "adaptive_quota", True),
+      minimum_cost=quota_cost("gmail.users.messages.list", profile=profile)
+                   if action == "count" else None,
+      persist_path=(quota_window_path(config_dir, mailbox)
+                    if exporting and config_dir and mailbox else None),
+      mailbox=mailbox)
+    # Show the reloaded window immediately instead of a fresh 6000.
+    _quota_limiter._maybe_emit(force=True)
   return _quota_limiter
 
 
@@ -555,6 +726,10 @@ def getQuota(method):
       total_cost += cost
       tracked_calls += 1
   if total_cost:
+    if total_cost > limiter.target_limit:
+      systemErrorExit(2, '本次请求需要 %d 单位，超过当前配额目标 %d 单位。'
+                      '请减小 --batch-size 或调高配额目标。'
+                      % (total_cost, limiter.target_limit))
     limiter.acquire(total_cost, calls=tracked_calls)
   return total_cost
 
@@ -589,6 +764,138 @@ def getProgPath():
     # Source code
     return os.path.dirname(os.path.realpath(__file__))
 
+GMAIL_FORBIDDEN = 'Gmail 拒绝访问，请检查邮箱状态和只读委派范围'
+
+
+_OAUTH_REFRESH_REASONS = (
+  ('invalid_scope', '登录授权范围与当前版本不匹配，请重新授权'),
+  ('invalid_client', 'OAuth 客户端被拒绝，请重新授权'),
+  ('invalid_rapt', 'Google 要求重新验证身份，请重新授权'),
+  ('rapt_required', 'Google 要求重新验证身份，请重新授权'),
+  ('reauthentication is needed', 'Google 要求重新验证身份，请重新授权'),
+  ('temporarily_unavailable', 'Google 登录服务暂时不可用'),
+  ('invalid_grant', '登录已失效，请重新授权'),
+)
+
+
+def oauth_refresh_reason(exc):
+  """Safe category when Google answered with an OAuth error.
+
+  A RefreshError means the request reached Google and was rejected;
+  reporting it as a network/proxy failure sends the user to the wrong
+  layer.  Only allowlisted error names are matched, never raw text.
+  """
+  if not isinstance(exc, google.auth.exceptions.RefreshError):
+    return ''
+  text = str(exc).lower()
+  for needle, reason in _OAUTH_REFRESH_REASONS:
+    if needle in text:
+      return reason
+  if getattr(exc, 'retryable', False):
+    return 'Google 登录服务暂时不可用'
+  return 'Google 拒绝刷新登录，请重新授权'
+
+
+def transport_failure_reason(exc):
+  """Safe Chinese category for a transport failure; never exception text.
+
+  Distinguishes the layers a user can act on: proxy port, CONNECT
+  rejection, timeout, TLS/certificate, missing local CA bundle.
+  """
+  oauth_reason = oauth_refresh_reason(exc)
+  if oauth_reason:
+    return oauth_reason
+  try:
+    from gyb_gui_logic import _proxy_failure_reason
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+      seen.add(id(current))
+      reason = _proxy_failure_reason(current)
+      if reason != '连接失败':
+        return reason
+      current = current.__cause__ or current.__context__
+    return '网络连接失败'
+  except Exception:
+    return '网络连接失败'
+
+
+def oauth_login_invalid(exc):
+  """True only for a definite OAuth invalid-grant response.
+
+  A proxy/TLS/timeout error whose text merely contains 'invalid_grant'
+  must never clear the saved login or mark it expired.
+  """
+  if not isinstance(exc, google.auth.exceptions.RefreshError):
+    return False
+  if getattr(exc, 'retryable', False):
+    return False
+  text = str(exc).lower()
+  if 'invalid_rapt' in text or 'rapt_required' in text:
+    return False
+  return 'invalid_grant' in text or login_expired(exc)
+
+
+def login_expired(exc):
+  # Only structured OAuth/IAM expiry signals count.  A bare "401" in an
+  # HTML error page or proxy response must not clear the saved login.
+  text = str(exc).lower()
+  if 'invalid_rapt' in text or 'rapt_required' in text:
+    return False
+  return isinstance(exc, google.auth.exceptions.RefreshError) and any(
+    s in text for s in ('unauthenticated', 'expired or revoked',
+                        'invalid_token', 'invalid_grant'))
+
+
+def gmail_auth_error(exc, *, keyless=False, service_account=False):
+  """Safe, shared single-mailbox and batch diagnostics. Never relay OAuth data."""
+  text = str(exc).lower()
+  if 'invalid_grant' in text and (keyless or service_account) and any(s in text for s in (
+      'email', 'user', 'account', 'suspended', 'disabled', 'deleted')):
+    return 'mailbox_unavailable', '邮箱无法模拟，请检查用户是否存在、是否已停用或尚未开通 Gmail'
+  if login_expired(exc):
+    return 'token_expired', '登录授权已失效，请重新登录后继续导出'
+  if 'unauthorized_client' in text or 'client is unauthorized to retrieve access tokens' in text:
+    scope = ('https://www.googleapis.com/auth/gmail.readonly' if keyless
+             else 'https://mail.google.com/')
+    return 'dwd_not_authorized', '请超级管理员以服务账号唯一 ID 为客户端 ID 添加域名级委派范围 ' + scope
+  if 'signjwt' in text or (keyless and 'permission_denied' in text
+                           and not isinstance(exc, googleapiclient.errors.HttpError)):
+    return ('signjwt_missing', '请管理员在 Google Cloud IAM 中为操作者授予目标服务账号的 '
+            'iam.serviceAccounts.signJwt 权限，并检查是否已启用 IAM Service Account Credentials API')
+  if isinstance(exc, googleapiclient.errors.HttpError):
+    if keyless:
+      return 'gmail_forbidden', GMAIL_FORBIDDEN
+    if service_account:
+      return 'gmail_forbidden', 'Gmail 拒绝访问，请检查邮箱状态和域名级委派范围'
+    return 'insufficient_scope', 'Gmail 拒绝访问，请检查邮箱状态并重新授权读取邮件'
+  if 'invalid_grant' in text and (keyless or service_account) and any(s in text for s in (
+      'email', 'user', 'account', 'suspended', 'disabled', 'deleted')):
+    return 'mailbox_unavailable', '邮箱无法模拟，请检查用户是否存在、是否已停用或尚未开通 Gmail'
+  if service_account and not keyless:
+    return 'dwd_not_authorized', '请检查服务账号密钥、域名级委派的客户端 ID 和范围 https://mail.google.com/'
+  if keyless and 'invalid_grant' not in text:
+    return 'delegation_failed', '服务账号委派失败，请检查邮箱权限或稍后重试'
+  return 'token_expired', '登录授权已失效，请重新登录后继续导出'
+
+
+def _export_auth_message(exc):
+  opts = globals().get('options')
+  kind, hint = gmail_auth_error(
+      exc, keyless=bool(getattr(opts, 'impersonate_service_account', None)),
+      service_account=getattr(opts, 'service_account', False))
+  return '授权错误 [%s] %s。' % (kind, hint)
+
+
+def _exit_export_auth_error(exc, code):
+  if getattr(globals().get('options'), 'action', None) in ('backup', 'count'):
+    message = _export_auth_message(exc)
+    if getattr(options, 'require_remembered_login', False) and '[token_expired]' in message:
+      code = 23
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
 def getValidOauth2TxtCredentials(force_refresh=False):
   """Gets OAuth2 credentials which are guaranteed to be fresh and valid."""
   credentials = getOauth2TxtStorageCredentials()
@@ -598,16 +905,31 @@ def getValidOauth2TxtCredentials(force_refresh=False):
       try:
         req = google_auth_httplib2.Request(_createHttpObj())
         credentials.refresh(req)
-        writeCredentials(credentials)
-        break
       except google.auth.exceptions.RefreshError as e:
+        if getattr(e, 'retryable', False):
+          # Temporary OAuth service failure, not an expired login.
+          if os.getenv('GYB_GUI'):
+            raise LoginRefreshError('登录服务暂时不可用') from None
+          if n != retries:
+            waitOnFailure(n, retries, 'retryable refresh error')
+            continue
+          systemErrorExit(4, '暂时无法刷新登录，请稍后重试。')
+        _exit_export_auth_error(e, 18)
         systemErrorExit(18, str(e))
-      except (google.auth.exceptions.TransportError, httplib2.ServerNotFoundError, RuntimeError) as e:
+      except (google.auth.exceptions.TransportError, OSError, RuntimeError) as e:
+        # Network-stage failures only; writeCredentials below is kept
+        # out of this handler so disk errors are not misread as network.
+        if os.getenv('GYB_GUI'):
+          raise LoginRefreshError(transport_failure_reason(e)) from None
         if n != retries:
-          waitOnFailure(n, retries, str(e))
+          waitOnFailure(n, retries, transport_failure_reason(e))
           continue
-        systemErrorExit(4, str(e))
+        systemErrorExit(4, '网络连接失败（%s）。' % transport_failure_reason(e))
+      writeCredentials(credentials)
+      break
   elif credentials is None or not credentials.valid:
+    if getattr(options, 'require_remembered_login', False):
+      raise LoginRequiredError('[login_required] 请先在「账号与授权」页登录个人账号。')
     requestOAuthAccess()
     credentials = getOauth2TxtStorageCredentials()
   return credentials
@@ -619,6 +941,13 @@ def getOauth2TxtStorageCredentials():
   if not oauth_string:
     return
   oauth_data = json.loads(oauth_string)
+  if 'dpapi' in oauth_data:
+    try:
+      oauth_data = remember.read_personal(oauth_data)
+    except Exception:
+      raise LoginRequiredError('[login_required] 无法读取本机授权，请重新授权。') from None
+    # CLI refreshes of a desktop credential must also stay encrypted.
+    options.protected_personal = True
   oauth_data['type'] = 'authorized_user'
   if os.environ.get('GOOGLE_API_CLIENT_CERTIFICATE') and \
      os.environ.get('GOOGLE_API_CLIENT_PRIVATE_KEY'):
@@ -660,6 +989,8 @@ running:
   return (client_id, client_secret)
 
 def requestOAuthAccess():
+  if os.getenv('GYB_GUI') and not remember.supported():
+    raise LoginStorageError
   auth_as = options.use_admin if options.use_admin else options.email
   credentials = getOauth2TxtStorageCredentials()
   if credentials and credentials.valid:
@@ -726,7 +1057,8 @@ def requestOAuthAccess():
   for i in range(0, len(selected_scopes)):
     if selected_scopes[i] == '*':
       scopes.append(possible_scopes[i])
-  credentials = _run_oauth_flow(client_id, client_secret, scopes, access_type='offline', login_hint=auth_as)
+  credentials = _run_oauth_flow(client_id, client_secret, scopes, access_type='offline',
+                                login_hint=auth_as, local_server=bool(os.getenv('GYB_GUI')))
   writeCredentials(credentials)
 
 def writeCredentials(creds):
@@ -745,6 +1077,10 @@ def writeCredentials(creds):
   if _getValueFromOAuth('iss', creds) not in expected_iss:
     systemErrorExit(13, 'Wrong OAuth 2.0 credentials issuer. Got %s, expected one of %s' % (_getValueFromOAuth('iss', creds), ', '.join(expected_iss)))
   creds_data['decoded_id_token'] = _decodeIdToken(creds)
+  if os.getenv('GYB_GUI') or getattr(options, 'protected_personal', False):
+    if not remember.save_personal(cfgFile, creds_data):
+      raise LoginStorageError
+    return
   data = json.dumps(creds_data, indent=2, sort_keys=True)
   writeFile(cfgFile, data)
 
@@ -942,7 +1278,14 @@ def buildGAPIServiceObject(api, soft_errors=False):
     if api != 'gmail':
       sys.exit('Keyless access requires Gmail')
     credentials = impersonated_credentials.Credentials(
-        source_credentials=getCloudCredentials(None, renewable=True),
+        source_credentials=getCloudCredentials(
+            None, renewable=True,
+            remember_dir=(options.config_folder
+                          if getattr(options, 'remember_operator_login', False)
+                          else None),
+            service_account=options.impersonate_service_account,
+            require_remembered=getattr(
+                options, 'require_remembered_login', False)),
         target_principal=options.impersonate_service_account,
         target_scopes=['https://www.googleapis.com/auth/gmail.readonly'],
         subject=auth_as)
@@ -979,8 +1322,9 @@ def buildGAPIServiceObject(api, soft_errors=False):
     service._http = google_auth_httplib2.AuthorizedHttp(credentials, http=httpc)
     return service
   except (httplib2.ServerNotFoundError, RuntimeError) as e:
-    systemErrorExit(4, e)
+    systemErrorExit(4, type(e).__name__)
   except google.auth.exceptions.RefreshError as e:
+    _exit_export_auth_error(e, 5)
     if isinstance(e.args, tuple):
       e = e.args[0]
     systemErrorExit(5, e)
@@ -1062,21 +1406,29 @@ def _backoff(n, retries, reason, sleep=None, emit=None, minimum=0):
   return wait
 
 
-def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reasons=[], **kwargs):
+RATE_LIMIT_REASONS = ('userRateLimitExceeded', 'rateLimitExceeded')
+
+
+def callGAPI(service, function, soft_errors=False, throw_reasons=(), retry_reasons=(),
+             throw_statuses=(), **kwargs):
   retries = 10
   parameters = kwargs.copy()
   parameters.update(extra_args)
   total_waited = 0.0
   for n in range(1, retries+1):
+    cost = 0
     try:
       if function:
         method = getattr(service, function)(**parameters)
       else:
         method = service
 
-      getQuota(method)
-
-      return method.execute()
+      cost = getQuota(method)
+      response = method.execute()
+      # A successful batch envelope may contain throttled GETs.
+      if cost and not isinstance(method, BatchHttpRequest):
+        get_quota_limiter().record_result(True)
+      return response
     except googleapiclient.errors.MediaUploadSizeError as e:
       sys.stderr.write('\nERROR: %s' % (e))
       if soft_errors:
@@ -1089,18 +1441,28 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
             ssl.SSLError,
             httplib2.error.ServerNotFoundError,
             httplib2.error.HttpLib2Error) as e:
+      if cost:
+        get_quota_limiter().record_result(False)
       if n == retries or total_waited >= MAX_RETRY_WAIT_SECONDS:
-        sys.stderr.write('\nNetwork error after %s attempts: %s\n' % (n, e))
+        sys.stderr.write('\nNetwork error after %s attempts: %s\n' % (n, type(e).__name__))
         if soft_errors:
           return
         sys.exit(4)
-      total_waited += _backoff(n, retries, e)
+      total_waited += _backoff(n, retries, type(e).__name__)
       continue
     except googleapiclient.errors.HttpError as e:
       http_status, reason, message = http_details(e)
-      if reason in throw_reasons:
+      if http_status in throw_statuses or reason in throw_reasons:
         raise
       decision = retry_decision(http_status, reason, retry_reasons)
+      if getattr(globals().get('options'), 'action', None) in ('backup', 'count'):
+        # Never echo API response bodies or arbitrary reason fields into GUI logs.
+        message = 'Google API request failed'
+        if not isinstance(reason, str) or reason not in RETRYABLE_REASONS | DAILY_LIMIT_REASONS:
+          reason = http_status
+      if cost:
+        get_quota_limiter().record_result(False, rate_limited=(
+            decision == 'retry' and (http_status == 429 or reason in RATE_LIMIT_REASONS)))
       if decision == 'daily_limit':
         # Not recoverable by waiting minutes: stop clearly. Already
         # exported mail is in the local DB; rerun after the daily quota
@@ -1122,12 +1484,15 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
           sys.exit('Retry-After exceeds wait budget. Resume later.')
         total_waited += _backoff(n, retries, reason, minimum=delay)
         continue
+      if not soft_errors and decision == 'fatal' and http_status in (401, 403):
+        _exit_export_auth_error(e, http_status)
       sys.stderr.write('\n%s: %s - %s\n' % (http_status, message, reason))
       if soft_errors:
         sys.stderr.write(' - Giving up.\n')
         return
       sys.exit(int(http_status) if http_status else 1)
     except google.auth.exceptions.RefreshError as e:
+      _exit_export_auth_error(e, 403)
       sys.stderr.write('Error: Authentication Token Error - %s' % e)
       sys.exit(403)
 
@@ -1393,33 +1758,125 @@ def _run_oauth_flow(client_id, client_secret, scopes, access_type, login_hint=No
     # Needs to be set so oauthlib doesn't puke when Google changes our scopes
     os.environ['OAUTHLIB_RELAX_TOKEN_SCOPE'] = 'true'
     if local_server:
-        # A persistent batch process owns stdin/stdout for GUI commands.
+        # The desktop login must not send the OAuth URL to a URL shortener.
         # Use a private loopback callback, without a console or helper processes.
         flow.run_local_server(host='127.0.0.1', port=0, timeout_seconds=300,
                               authorization_prompt_message=None,
-                              success_message=MESSAGE_LOCAL_SERVER_SUCCESS, **kwargs)
+                              success_message='Google authorization received. Return to MailVault.', **kwargs)
     else:
         flow.run_dual(use_console_flow=True, **kwargs)
     return flow.credentials
 
-def getCloudCredentials(login_hint, renewable=False, *, local_server=False):
-  scope = 'https://www.googleapis.com/auth/cloud-platform'
-  client_id = '297408095146-fug707qsjv4ikron0hugpevbrjhkmsk7.apps.googleusercontent.com'
-  client_secret = 'qM3dP8f_4qedwzWQE1VR4zzU'
-  if not renewable:
-    return _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
-  # google-auth refreshes this source when renewing the delegated subject.
-  # Never serialize the operator's cloud-platform token.
-  source = _run_oauth_flow(client_id, client_secret, scope, 'offline',
-                           login_hint, consent=True, local_server=local_server)
-  if not source.refresh_token:
-    sys.exit('No refresh token issued. Reauthorize before starting the export.')
+def _operator_email(source, login_hint):
+  """Best-effort operator address for display/binding; never a secret."""
+  id_token = getattr(source, 'id_token', None)
+  if id_token:
+    try:
+      import base64
+      payload = id_token.split('.')[1]
+      payload += '=' * (-len(payload) % 4)
+      claims = json.loads(base64.urlsafe_b64decode(payload))
+      if claims.get('email'):
+        return claims['email']
+    except Exception:
+      pass
+  return login_hint or ''
+
+
+def _remembered_source(record, config_dir, service_account, notify):
+  """Refresh a DPAPI-stored operator login; None means use the browser."""
+  if record is None:
+    return None
+  if not remember.binding_matches(record, service_account):
+    notify('已记住的登录与当前服务账号不匹配，请重新授权。')
+    return None
+  source = remember.operator_credentials(record)
+  http = _createHttpObj(timeout=30)
+  try:
+    source.refresh(google_auth_httplib2.Request(http))
+  except Exception as exc:
+    if oauth_login_invalid(exc):
+      remember.clear_login(config_dir)
+      notify('已记住的登录已失效，请重新授权。')
+    else:
+      raise LoginRefreshError(transport_failure_reason(exc)) from None
+    return None
+  finally:
+    http.close()
+  who = record.get('operator_email') or ''
+  notify('已使用记住的登录' + ('（%s）' % who if who else '') + '，无需重新授权。')
   return source
 
 
+class LoginRequiredError(Exception):
+  """No usable remembered login; authorize on the GUI auth page."""
+
+
+class LoginRefreshError(Exception):
+  """The saved login could not be refreshed. Its validity is unknown.
+
+  ``reason`` is a safe transport category (see transport_failure_reason),
+  never exception text, so the GUI log can say which layer failed.
+  """
+
+  def __init__(self, reason=''):
+    super().__init__(reason)
+    self.reason = reason
+
+
+class LoginStorageError(Exception):
+  """A desktop credential could not be protected or saved."""
+
+
+def getCloudCredentials(login_hint, renewable=False, *, local_server=False,
+                        remember_dir=None, service_account=None, notify=None,
+                        require_remembered=False):
+  scope = remember.CLOUD_SCOPE
+  client_id = remember.OPERATOR_CLIENT_ID
+  client_secret = remember.OPERATOR_CLIENT_SECRET
+  if not renewable:
+    return _run_oauth_flow(client_id, client_secret, scope, 'online', login_hint)
+  if require_remembered and not (remember_dir and service_account):
+    raise LoginRequiredError(
+        '[login_required] 尚未登录，请到「账号与授权」页授权登录。')
+  notify = notify or (lambda message: print(message, flush=True))
+  # No 'email' scope: Google does not grant it to this client, so every
+  # refresh warned "missing scopes email". openid alone suffices; the
+  # operator address comes from the id_token claim or login_hint, and a
+  # refresh token issued with the old scope set stays valid for this subset.
+  scopes = list(remember.OPERATOR_SCOPES)
+  known_operator = ''
+  if remember_dir and service_account:
+    record = remember.load_login(remember_dir)
+    source = _remembered_source(record, remember_dir, service_account, notify)
+    if source is not None:
+      return source
+    if require_remembered:
+      raise LoginRequiredError(
+          '[login_required] 尚未登录或登录已失效，请到「账号与授权」页'
+          '点「前往 Google 授权」登录一次，单箱、组织清单与批量共用该登录。')
+    if record and remember.binding_matches(record, service_account):
+      known_operator = record.get('operator_email') or ''
+  # google-auth refreshes this source when renewing the delegated subject.
+  # The refresh token stays in memory, except for the opt-in DPAPI store.
+  notify('请在系统浏览器中登录 Google 并授权。')
+  source = _run_oauth_flow(client_id, client_secret, scopes, 'offline',
+                           login_hint, consent=True, local_server=local_server)
+  if not source.refresh_token:
+    sys.exit('No refresh token issued. Reauthorize before starting the export.')
+  if remember_dir and service_account:
+    if remember.save_login(
+        remember_dir, refresh_token=source.refresh_token,
+        operator_email=_operator_email(source, login_hint) or known_operator,
+        service_account=service_account):
+      notify('登录已记住，下次启动无需重新授权（可在「账号与授权」退出登录）。')
+    else:
+      raise LoginStorageError
+  return source
+
 def getCRMService(login_hint):
   credentials = getCloudCredentials(login_hint)
-  httpc = google_auth_httplib2.AuthorizedHttp(credentials)
+  httpc = google_auth_httplib2.AuthorizedHttp(credentials, _createHttpObj())
   crm = build(
           'cloudresourcemanager',
           'v1',
@@ -1845,14 +2302,17 @@ def ensure_checksums(conn):
                   uid TEXT PRIMARY KEY, sha256 TEXT NOT NULL)""")
 
 
-def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder, verified=None):
+def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder, verified=None,
+                         signatures=None):
   row = sqlcur.execute("""SELECT message_filename FROM uids NATURAL JOIN messages
                           WHERE uid = ?""", (message_num,)).fetchone()
   if not row:
     return False
   path = os.path.join(backup_folder, row[0])
-  size = os.path.getsize(path) if os.path.isfile(path) else 0
-  if not size:
+  if not os.path.isfile(path):
+    return False
+  signature = gyb_history.signature(path)
+  if not signature[0]:
     return False
   # Older databases have no digests. Do not manufacture a trusted digest
   # from an unverified legacy file or force a full historical redownload.
@@ -1867,9 +2327,28 @@ def message_is_backed_up(message_num, sqlcur, sqlconn, backup_folder, verified=N
           digest.update(chunk)
       if digest.hexdigest() != expected[0]:
         return False
+  if signatures is not None:
+    signatures[message_num] = signature
   if verified:
-    verified(size)
+    verified(signature[0])
   return True
+
+
+def _sync_directory(directory):
+  """Persist the rename on filesystems that support directory fsync."""
+  if not hasattr(os, 'O_DIRECTORY'):
+    return
+  try:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(fd)
+    finally:
+      os.close(fd)
+  except OSError as exc:
+    # E.g. write-only directories and filesystems without directory fsync.
+    # Propagate real storage errors (including ENOSPC and EIO).
+    if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EACCES, errno.EPERM):
+      raise
 
 
 def write_eml(path, data):
@@ -1882,6 +2361,7 @@ def write_eml(path, data):
       tmp.flush()
       os.fsync(tmp.fileno())
     os.replace(tmp.name, path)
+    _sync_directory(directory)
   finally:
     if os.path.exists(tmp.name):
       os.unlink(tmp.name)
@@ -2118,7 +2598,11 @@ def labelsToLabelIds(labels):
   return labelIds
 
 def refresh_message(response):
-  if 'labelIds' in response:
+  # Gmail may omit an empty repeated field after removing the last label.
+  if 'labelIds' not in response:
+    sqlcur.execute('DELETE FROM labels WHERE message_num=(SELECT message_num FROM uids WHERE uid=?)',
+                   (response['id'],))
+  else:
     labels = labelIdsToLabels(response['labelIds'])
     sqlcur.execute('DELETE FROM current_labels')
     sqlcur.executemany(
@@ -2190,14 +2674,9 @@ def backup_chat(request_id, response, exception):
                                   str(message_date.tm_mday))
   message_rel_filename = os.path.join(message_rel_path,
                                       message_file_name)
-  message_full_path = os.path.join(options.local_folder,
-                                   message_rel_path)
   message_full_filename = os.path.join(options.local_folder,
                                        message_rel_filename)
-  if not os.path.isdir(message_full_path):
-    os.makedirs(message_full_path)
-  with open(message_full_filename, 'wb') as f:
-    f.write(message.as_string().encode())
+  write_eml(message_full_filename, message.as_string().encode())
   sqlcur.execute("""
             INSERT INTO messages (
                      message_filename,
@@ -2213,11 +2692,15 @@ def backup_chat(request_id, response, exception):
        INSERT INTO labels (message_num, label) VALUES (?, ?)""",
                           (message_num, label))
 
-def backup_message(response):
+def backup_message(response, saved_uid=None):
   uid = response['id']
   labels = labelIdsToLabels(response.get('labelIds', []))
   timestamp = int(response['internalDate']) / 1000
-  date = time.gmtime(timestamp)
+  try:
+    date = time.gmtime(timestamp)
+  except OSError as exc:
+    # Some platforms report an out-of-range message date as an I/O error.
+    raise ValueError('Invalid Gmail internalDate') from exc
   try:
     local_date = datetime.datetime.fromtimestamp(timestamp)
   except (OSError, IOError, OverflowError):
@@ -2238,6 +2721,10 @@ def backup_message(response):
     number = old[0]
     sqlcur.execute('UPDATE messages SET message_filename=?, message_internaldate=? '
                    'WHERE message_num=?', (relative, local_date, number))
+    if sqlcur.rowcount == 0:
+      # The UID survived but its index row did not. Restore it in place.
+      sqlcur.execute('INSERT INTO messages(message_num, message_filename, message_internaldate) '
+                     'VALUES (?, ?, ?)', (number, relative, local_date))
     sqlcur.execute('DELETE FROM labels WHERE message_num=?', (number,))
   else:
     sqlcur.execute('INSERT INTO messages(message_filename, message_internaldate) '
@@ -2248,16 +2735,59 @@ def backup_message(response):
                      ((number, label) for label in labels))
   sqlcur.execute('INSERT OR REPLACE INTO eml_checksums VALUES (?, ?)',
                  (uid, hashlib.sha256(raw).hexdigest()))
+  if saved_uid:
+    saved_uid(uid, os.path.join(options.local_folder, relative), old is None)
   return len(raw)
 
 
-def read_batch(ids, kind, save, failed, progress):
+MESSAGE_FAILURE_LABELS = {
+  'deleted': '邮件已不存在，已跳过',
+  'http_error': 'Gmail 接口返回错误',
+  'invalid_response': 'Gmail 返回数据异常',
+  'invalid_data': '邮件数据异常，无法保存',
+  'database_error': '本地数据库写入失败',
+  'processing_error': '邮件处理失败',
+  'retry_exhausted': '多次重试仍失败',
+}
+
+
+def _safe_reason(reason):
+  text = str(reason or '')
+  return text if re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', text) else ''
+
+
+def _message_failure(uid, code, attempt, details=None, http_status=None, reason=''):
+  """Record + log one message failure; never subject/body/credential text."""
+  reason = _safe_reason(reason)
+  if details is not None:
+    details[uid] = (code, http_status, reason, attempt)
+  label = MESSAGE_FAILURE_LABELS.get(code, '邮件导出失败')
+  extra = ('，HTTP %s' % http_status) if http_status else ''
+  if reason:
+    extra += '，%s' % reason
+  print('邮件 %s… 导出失败：%s%s（第 %d 次尝试），继续处理其余邮件。'
+        % (str(uid)[:8], label, extra, attempt), flush=True)
+  emit_status({'type': 'message_failure', 'uid': str(uid)[:8], 'code': code,
+               'http_status': http_status, 'reason': reason, 'attempt': attempt})
+
+
+def read_batch(ids, kind, save, failed, progress, details=None, skipped=None):
   """Retry only missing or transiently failed GETs before the next batch."""
   fields = {'backup': 'id,labelIds,internalDate,raw', 'refresh': 'id,labelIds',
             'size': 'id,sizeEstimate'}[kind]
-  pending = list(ids)
-  waited = 0
-  for attempt in range(1, 11):
+  limiter = get_quota_limiter()
+  method = 'gmail.users.messages.get' if kind == 'backup' else 'gmail.users.messages.get.metadata'
+  cost = quota_cost(method, profile=limiter.profile)
+  work = [(list(ids), 1, 0)] if ids else []
+  last_error = {}
+  while work:
+    pending, attempt, waited = work.pop()
+    # A throttle can shrink the window after the size probe or before a
+    # retry. Keep the retry count and wait budget for both resulting parts.
+    capacity = max(1, limiter.target_limit // cost)
+    if len(pending) > capacity:
+      work.append((pending[capacity:], attempt, waited))
+      pending = pending[:capacity]
     replies = {}
     def collect(uid, response, error):
       replies[uid] = (response, error)
@@ -2268,39 +2798,76 @@ def read_batch(ids, kind, save, failed, progress):
         userId='me', id=uid, format='raw' if kind == 'backup' else 'minimal',
         fields=fields)
       batch.add(request, callback=collect, request_id=uid)
-    # Whole-batch failures are handled by callGAPI, including daily limits.
-    callGAPI(batch, None)
+    # Handle whole-batch throttling here too, so the next attempt can be
+    # split to fit the reduced target. Only this loop backs off in that case.
+    try:
+      callGAPI(batch, None, throw_statuses=(429,), throw_reasons=RATE_LIMIT_REASONS)
+    except googleapiclient.errors.HttpError as exc:
+      replies = {uid: (None, exc) for uid in pending}
+    throttled = False
     retry = []
     daily = False
     denied = None
     delay = 0
-    saved = 0
+    saved = excluded_count = 0
     for uid in pending:
       data, error = replies.pop(uid, (None, None))
       if error is None and data and data.get('id') == uid:
-        if kind == 'backup' and set(data.get('labelIds', [])) & {'CHAT', 'CHATS'}:
+        # Keep the commit boundary at the batch, even for the first savepoint.
+        # A bad row must not leave a UID that looks complete on the next run.
+        if not sqlconn.in_transaction:
+          sqlconn.execute('BEGIN')
+        sqlconn.execute('SAVEPOINT message_save')
+        try:
+          labels = data.get('labelIds', [])
+          if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+            raise ValueError('Invalid Gmail labelIds')
+          included = save(data) is not False
+        except (ValueError, TypeError, LookupError, AttributeError, OverflowError,
+                RuntimeError, sqlite3.IntegrityError, sqlite3.DataError) as exc:
+          # Disk, database availability and authentication failures remain fatal.
+          sqlconn.execute('ROLLBACK TO message_save')
           failed.add(uid)
-          continue
-        save(data)
-        saved += 1
+          code = ('database_error' if isinstance(exc, (sqlite3.IntegrityError, sqlite3.DataError))
+                  else 'processing_error' if isinstance(exc, RuntimeError) else 'invalid_data')
+          _message_failure(uid, code, attempt, details, reason=type(exc).__name__)
+        else:
+          if included:
+            saved += 1
+          else:
+            excluded_count += 1
+        sqlconn.execute('RELEASE message_save')
         continue
       decision = 'retry'
+      status = reason = None
       if isinstance(error, googleapiclient.errors.HttpError):
         status, reason, _ = http_details(error)
+        if status == 404:
+          # Listed a moment ago, gone now: retrying cannot bring it back.
+          if skipped is not None:
+            skipped.add(uid)
+          _message_failure(uid, 'deleted', attempt, details, 404, reason)
+          continue
         decision = retry_decision(status, reason)
         if decision == 'retry':
+          throttled |= status == 429 or reason in RATE_LIMIT_REASONS
           delay = max(delay, retry_after(error))
         elif decision == 'daily_limit':
           daily = True
         elif status in (401, 403):
           # googleapiclient has already refreshed and replayed a 401.
-          denied = status
-        else:
-          print('Message %s failed: HTTP %s (%s)' % (uid, status, reason))
+          denied = _export_auth_message(error) + (
+            '（Invalid credentials 401）' if status == 401 else '（Access denied 403）')
       if decision == 'retry':
+        last_error[uid] = (status, reason)
         retry.append(uid)
+      elif decision == 'daily_limit' or denied:
+        failed.add(uid)
       else:
         failed.add(uid)
+        _message_failure(uid, 'http_error' if status else 'invalid_response',
+                         attempt, details, status, reason or '')
+    limiter.record_result(saved + excluded_count == len(pending), rate_limited=throttled)
     sqlconn.commit()
     progress(saved)
     del batch, replies, data, error
@@ -2308,30 +2875,48 @@ def read_batch(ids, kind, save, failed, progress):
       emit_status({'type': 'quota', 'state': 'daily_limit', 'wait_seconds': 0})
       sys.exit(21)
     if denied:
-      sys.exit('Invalid credentials (401). Reauthorize and resume.' if denied == 401
-               else 'Access denied (403). Check Gmail permissions before resuming.')
+      if getattr(options, 'require_remembered_login', False) and '[token_expired]' in denied:
+        systemErrorExit(23, denied)
+      sys.exit(denied)
     if not retry:
-      return
+      continue
     if attempt == 10 or waited + max(delay, backoff_seconds(attempt, lambda: 1)) > MAX_RETRY_WAIT_SECONDS:
-      emit_status({'type': 'incomplete', 'failed': len(failed) + len(retry)})
+      for uid in retry:
+        failed.add(uid)
+        status, reason = last_error.get(uid, (None, None))
+        _message_failure(uid, 'retry_exhausted', attempt, details, status, reason or '')
+      for deferred, tries, _ in work:
+        if tries > 1:
+          for uid in deferred:
+            failed.add(uid)
+            status, reason = last_error.get(uid, (None, None))
+            _message_failure(uid, 'retry_exhausted', tries, details, status, reason or '')
+      emit_status({'type': 'incomplete', 'failed': len(failed)})
       sys.exit(20)
     waited += _backoff(attempt, 10, 'batch failures', minimum=delay)
-    pending = retry
+    work.append((retry, attempt + 1, waited))
 
 
-def download_messages(ids, kind, failed, committed=None):
+def download_messages(ids, kind, failed, committed=None, *, saved_uid=None, excluded=None, details=None, skipped=None):
   limiter = get_quota_limiter()
   method = 'gmail.users.messages.get'
   if kind == 'refresh':
     method += '.metadata'
   cost = quota_cost(method, profile=limiter.profile)
-  size = min(options.batch_size, limiter.target_limit // cost)
   done = pending_bytes = 0
   def save(data):
     nonlocal pending_bytes
+    labels = set(data.get('labelIds', []))
+    # Unlike messages.list, history.list has no q or includeSpamTrash filter.
+    if excluded is not None and (labels & {'CHAT', 'CHATS'} or
+        (not options.spamtrash and labels & {'SPAM', 'TRASH'})):
+      excluded.add(data['id'])
+      return False
     if kind == 'backup':
-      pending_bytes += backup_message(data)
-    else:
+      if labels & {'CHAT', 'CHATS'}:
+        raise ValueError('Unexpected chat message')
+      pending_bytes += backup_message(data, saved_uid)
+    elif options.refresh or options.organize_view:
       refresh_message(data)
 
   def progress(count):
@@ -2344,34 +2929,180 @@ def download_messages(ids, kind, failed, committed=None):
     rewrite_line('%s %s of %s messages' % (verb, done, len(ids)))
 
   budget = options.memory_limit * 1024 * 1024 if kind == 'backup' else 0
-  for start in range(0, len(ids), size):
+  start = 0
+  while start < len(ids):
+    size = max(1, min(options.batch_size, limiter.target_limit // cost))
     chunk = ids[start:start + size]
+    start += size
     if not budget or len(chunk) == 1:
-      read_batch(chunk, kind, save, failed, progress)
+      read_batch(chunk, kind, save, failed, progress, details, skipped)
       continue
     # Probe only the next chunk. A single oversized message travels alone.
     sizes = {}
     def remember(data):
       sizes[data['id']] = int(data['sizeEstimate'])
-    read_batch(chunk, 'size', remember, failed, lambda n: None)
+    read_batch(chunk, 'size', remember, failed, lambda n: None, details, skipped)
     group = []
     used = 0
     for uid in chunk:
       if uid not in sizes:
         continue
       if group and used + sizes[uid] > budget:
-        read_batch(group, kind, save, failed, progress)
+        read_batch(group, kind, save, failed, progress, details, skipped)
         group = []
         used = 0
       group.append(uid)
       used += sizes[uid]
     if group:
-      read_batch(group, kind, save, failed, progress)
+      read_batch(group, kind, save, failed, progress, details, skipped)
   print()
 
 
+def _backup_plan(settings):
+  """Choose a safe cursor and only examine changed or suspect UIDs locally."""
+  users = gmail.users()
+  # history.list cannot represent arbitrary search expressions. A filtered
+  # export must neither consume nor replace a whole-mailbox checkpoint.
+  scope = ('spamtrash=%d,refresh=%d' % (options.spamtrash, options.refresh)
+           if options.gmail_search == '-is:chat' else None)
+  start = settings.get('history_id')
+  expired = False
+  if (scope and scope == settings.get('history_scope') and gyb_history.valid_id(start)
+      and settings.get('history_count') ==
+          str(sqlconn.execute('SELECT count(*) FROM sync_active').fetchone()[0])):
+    emit_status({'type': 'sync', 'mode': 'incremental', 'added': 0, 'failed': 0})
+    changes = gyb_history.read_changes(users, start, callGAPI)
+    if changes is not None:
+      return (scope, changes, False, *gyb_history.scan_local(sqlconn, options.local_folder, changes))
+    expired = True
+    print('Gmail 历史记录已过期，改为全量核对。已导出的邮件会保留。')
+
+  # Capture the lower bound BEFORE page one. Changes during listing or
+  # downloading may be seen twice, but the next run will not skip them.
+  emit_status({'type': 'sync', 'mode': 'full', 'added': 0, 'failed': 0})
+  cursor = ''
+  if scope:
+    profile = callGAPI(users, 'getProfile', userId='me', fields='historyId')
+    if isinstance(profile, dict) and gyb_history.valid_id(profile.get('historyId')):
+      cursor = profile['historyId']
+    else:
+      print('未取得有效的 Gmail 历史编号，下次仍将全量核对。')
+  changes = gyb_history.Changes(cursor)
+  rows = callGAPIpages(users.messages(), 'list', items='messages',
+    page_message='Got %%total_items%% Message IDs', maxResults=500,
+    userId='me', includeSpamTrash=options.spamtrash, q=options.gmail_search,
+    fields='nextPageToken,messages/id')
+  candidates = dict.fromkeys(gyb_history.message_id(row) for row in rows)
+  if expired:
+    # Exact transitions cannot be reconstructed once history expires.
+    changes.events.append((cursor, '', 'historyExpired', '[]'))
+    for uid, in sqlconn.execute('SELECT uid FROM sync_active'):
+      if uid not in candidates:
+        changes.events.append((cursor, uid, 'absentFromListing', '[]'))
+  return scope, changes, True, candidates, 0, 0
+
+
+def _backup_mailbox(settings, backup_progress):
+  ensure_checksums(sqlconn)
+  gyb_history.ensure_tables(sqlconn)
+  try:
+    scope, changes, full, candidates, already, size = _backup_plan(settings)
+  except gyb_history.InvalidHistory as exc:
+    systemErrorExit(20, '%s，未更新同步位置，请重新导出。' % exc)
+  gyb_history.journal(sqlconn, changes)
+  mode = 'full' if full else 'incremental'
+  total = already + len(candidates)
+  failed = set()
+  failure_details = {}
+  gone = set()
+  excluded = set()
+  files = {}
+  to_backup = []
+  to_refresh = []
+  added = pending_added = downloaded = 0
+  print("GYB needs to examine %s messages" % total)
+  for uid in candidates:
+    if message_is_backed_up(uid, sqlcur, sqlconn, options.local_folder, signatures=files):
+      already += 1
+      size += files[uid][0]
+      # For CLI exports excluding spam/trash we also need current membership
+      # when a label change moved a previously archived message in or out.
+      # The GUI skips full label refreshes, but the view still needs the
+      # current labels of messages Gmail reports as changed. Only the regular
+      # backup updates metadata. Offline organization stays read-only.
+      if ((options.refresh and full) or
+          (uid in changes.touched and (options.refresh or options.organize_view))):
+        to_refresh.append(uid)
+      elif uid in changes.touched and (not options.spamtrash or not sqlcur.execute(
+          'SELECT 1 FROM eml_checksums WHERE uid=?', (uid,)).fetchone()):
+        # Older imports (including backup-chat) have no raw digest. Check
+        # their current labels before adding them to the active mailbox.
+        to_refresh.append(uid)
+    else:
+      to_backup.append(uid)
+  print("GYB already has a backup of %s messages" % already)
+  print("GYB needs to backup %s messages" % len(to_backup))
+
+  def saved_uid(uid, path, new):
+    nonlocal pending_added
+    files[uid] = gyb_history.signature(path)
+    pending_added += int(new)
+
+  def committed(count, length, complete=False):
+    nonlocal downloaded, size, added, pending_added
+    added += pending_added
+    pending_added = 0
+    downloaded += count
+    size += length
+    emit_status({'type': 'sync', 'mode': mode, 'added': added, 'failed': len(failed),
+                 'total': total - len(excluded) - len(gone), 'already': already, 'downloaded': downloaded})
+    if backup_progress:
+      backup_progress(total - len(excluded) - len(gone), already + downloaded, size, complete)
+
+  committed(0, 0)
+  try:
+    download_messages(to_backup, 'backup', failed, committed, saved_uid=saved_uid,
+                      excluded=excluded if scope else None,
+                      details=failure_details, skipped=gone)
+    print("GYB needs to refresh %s messages" % len(to_refresh))
+    if to_refresh:
+      sqlcur.execute("CREATE TEMP TABLE current_labels (label TEXT)")
+      download_messages(to_refresh, 'refresh', failed, excluded=excluded if scope else None,
+                        details=failure_details, skipped=gone)
+      for uid in excluded.intersection(files):
+        already -= 1
+        size -= files[uid][0]
+  except SystemExit:
+    sqlconn.rollback()
+    if failed:
+      gyb_history.finish(sqlconn, scope, changes, full, files, excluded, failed,
+                         failure_details, gone)
+      emit_status({'type': 'sync', 'mode': mode, 'added': added, 'failed': len(failed)})
+    raise
+
+  gyb_history.finish(sqlconn, scope, changes, full, files, excluded, failed,
+                         failure_details, gone)
+  emit_status(get_quota_limiter().snapshot('incomplete' if failed else 'complete'))
+  if failed:
+    print("GYB backup incomplete: %s messages still failed." % len(failed))
+    print("失败邮件编号已记录在 msg-db.sqlite 的 backup_failures 表中。")
+    committed(0, 0)
+    emit_status({'type': 'incomplete', 'failed': len(failed), 'total': total - len(excluded) - len(gone)})
+    sys.exit(20)
+  committed(0, 0, complete=True)
+
+
 def _createHttpObj(cache=None, timeout=600):
-  http_args = {'cache': cache, 'timeout': timeout}
+  # Pass the bundled CA explicitly: httplib2 freezes its default
+  # CA_CERTS at import time, and processes that import httplib2 before
+  # this module sets HTTPLIB2_CA_CERTS (batch core) would otherwise
+  # point at certifi data the frozen exe does not ship.
+  http_args = {'cache': cache, 'timeout': timeout,
+               'ca_certs': CA_CERTS_PEM if os.path.isfile(CA_CERTS_PEM) else None}
+  if os.getenv('GYB_GUI'):
+    from gyb_gui_logic import decode_proxy_info
+    http_args['proxy_info'] = lambda method: decode_proxy_info(
+        httplib2.proxy_info_from_environment(method))
   if 'tls_max_version' in options:
     http_args['tls_maximum_version'] = options.tls_max_version
   if 'tls_min_version' in options:
@@ -2567,28 +3298,9 @@ def convert_timestamp(val):
         else:
             raise v
 
-@contextmanager
-def export_lock(resource):
-  """Process-scoped advisory lock. The OS releases it even on GUI kill."""
-  key = hashlib.sha256(resource.encode('utf-8')).hexdigest()
-  directory = os.path.join(tempfile.gettempdir(), 'gyb-locks')
-  os.makedirs(directory, mode=0o700, exist_ok=True)
-  with open(os.path.join(directory, key), 'a+b') as handle:
-    try:
-      if os.name == 'nt':
-        import msvcrt
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-      else:
-        import fcntl
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-      sys.exit('Mailbox or backup folder already in use. Close the other export first.')
-    yield
-
-
-def main(argv, *, backup_service=None, backup_progress=None):
-  global options, _quota_limiter
+def main(argv, *, backup_service=None, backup_progress=None, backup_status=None):
+  global options, _quota_limiter, _backup_status, allLabelIds
+  configure_utf8_stdio()
   options = SetupOptionParser(argv)
   _quota_limiter = None
   with ExitStack() as locks:
@@ -2599,15 +3311,51 @@ def main(argv, *, backup_service=None, backup_progress=None):
         folder = options.local_folder
         if folder == 'XXXuse-email-addressXXX':
           folder = 'GYB-GMail-Backup-' + options.email
-        locks.enter_context(export_lock('dir:' + os.path.normcase(os.path.realpath(folder))))
-    if options.action != 'backup':
-      return run_action()
+        locks.enter_context(directory_lock(folder))
     try:
+      if options.action != 'backup':
+        return run_action()
+      allLabelIds = {}
+      _backup_status = backup_status
       return run_action(backup_service, backup_progress)
+    except LoginRequiredError as exc:
+      print(str(exc), flush=True)
+      sys.exit(23)
+    except LoginRefreshError as exc:
+      detail = '（%s）' % exc.reason if exc.reason else ''
+      if '重新授权' in exc.reason or '重新验证' in exc.reason:
+        systemErrorExit(4, '[login_refresh] 暂时无法刷新登录%s。' % detail)
+      systemErrorExit(4, '[login_refresh] 暂时无法刷新登录%s，'
+                         '请检查网络和代理能否访问 oauth2.googleapis.com 后重试。' % detail)
+    except LoginStorageError:
+      systemErrorExit(24, '[login_storage] 无法加密保存登录，请检查 Windows 账号和配置目录权限。')
+    except google.auth.exceptions.RefreshError as exc:
+      # Initial credential refresh happens before the API retry loop. Keep
+      # its previous process exit code, but never print the exception body.
+      _exit_export_auth_error(exc, 1)
+      if os.getenv('GYB_GUI'):
+        systemErrorExit(1, 'Google 授权未完成，请在「账号与授权」页重试。')
+      raise
+    except googleapiclient.errors.HttpError as exc:
+      if exc.resp.status in (401, 403):
+        _exit_export_auth_error(exc, 1)
+      if os.getenv('GYB_GUI'):
+        systemErrorExit(1, 'Google API 请求失败，HTTP %d' % exc.resp.status)
+      raise
+    except Exception as exc:
+      # Transport and OAuth exceptions can include proxy credentials,
+      # callback URLs or token responses. Do not forward them to the GUI.
+      if os.getenv('GYB_GUI') and backup_service is None:
+        if isinstance(exc, (google.auth.exceptions.TransportError, httplib2.HttpLib2Error,
+                            ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError)):
+          systemErrorExit(4, '网络连接失败，请检查代理设置。')
+        systemErrorExit(1, '操作未完成（%s）。' % type(exc).__name__)
+      raise
     finally:
+      _backup_status = None
       # Closing rolls back only uncommitted rows. A later run can replace
       # an orphan EML left after an interruption between replace and commit.
-      if 'sqlconn' in globals():
+      if options.action == 'backup' and globals().get('sqlconn') is not None:
         sqlconn.close()
 
 
@@ -2616,7 +3364,15 @@ def run_action(backup_service=None, backup_progress=None):
   if options.debug:
     httplib2.debuglevel = 4
 
-  if backup_service is None:
+  if options.action == 'authorize-operator':
+    # Signing in is independent of any delegated mailbox or Gmail access.
+    if not remember.supported():
+      raise LoginStorageError
+    getCloudCredentials(None, renewable=True, local_server=True,
+                        remember_dir=options.config_folder,
+                        service_account=options.impersonate_service_account)
+    return
+  if backup_service is None and not os.getenv('GYB_GUI'):
     doGYBCheckForUpdates(debug=options.debug)
   if options.version:
     print(getGYBVersion())
@@ -2725,58 +3481,22 @@ def run_action(backup_service=None, backup_progress=None):
   if options.action == 'backup':
     if options.batch_size == 0:
       options.batch_size = 10
-    page_message = 'Got %%total_items%% Message IDs'
-    messages_to_process = callGAPIpages(gmail.users().messages(),
-      'list', items='messages', page_message=page_message, maxResults=500,
-      userId='me', includeSpamTrash=options.spamtrash, q=options.gmail_search,
-      fields='nextPageToken,messages/id')
-    backup_path = options.local_folder
-    if not os.path.isdir(backup_path):
-      os.mkdir(backup_path)
-    messages_to_backup = []
-    messages_to_refresh = []
-    # A changing mailbox may return a UID on more than one page.
-    messages_to_process = dict.fromkeys(m['id'] for m in messages_to_process)
-    exported = exported_bytes = 0
-    def verified(size):
-      nonlocal exported_bytes
-      exported_bytes += size
-
-    def committed(count, size, complete=False):
-      nonlocal exported, exported_bytes
-      exported += count
-      exported_bytes += size
-      if backup_progress:
-        backup_progress(len(messages_to_process), exported, exported_bytes, complete)
-
-    print("GYB needs to examine %s messages" % len(messages_to_process))
-    for message_num in messages_to_process:
-      if not newDB and message_is_backed_up(message_num, sqlcur, sqlconn,
-        options.local_folder, verified):
-        messages_to_refresh.append(message_num)
-      else:
-        messages_to_backup.append(message_num)
-    print("GYB already has a backup of %s messages" %
-      (len(messages_to_process) - len(messages_to_backup)))
-    backup_count = len(messages_to_backup)
-    print("GYB needs to backup %s messages" % backup_count)
-    ensure_checksums(sqlconn)
-    failed = set()
-    committed(len(messages_to_refresh), 0)
-    download_messages(messages_to_backup, 'backup', failed, committed)
-    if not options.refresh:
-      messages_to_refresh = []
-    print("GYB needs to refresh %s messages" % len(messages_to_refresh))
-    if messages_to_refresh:
-      sqlcur.execute("CREATE TEMP TABLE current_labels (label TEXT)")
-      download_messages(messages_to_refresh, 'refresh', failed)
-    emit_status(get_quota_limiter().snapshot('incomplete' if failed else 'complete'))
-    if failed:
-      print("GYB backup incomplete: %s messages still failed." % len(failed))
-      emit_status({"type": "incomplete", "failed": len(failed),
-                   "total": len(messages_to_process)})
-      sys.exit(20)
-    committed(0, 0, complete=True)
+    _backup_mailbox(db_settings, backup_progress)
+    if getattr(options, 'organize_view', None):
+      # Derived readable view; failures here must not fail the backup.
+      try:
+        sqlconn.commit()
+        import gyb_organize
+        counts = gyb_organize.organize_mailbox(
+            options.local_folder, options.organize_view, options.email)
+        print(gyb_organize.summary_text(counts), flush=True)
+        if counts['copied'] or counts['missing']:
+          emit_status({'type': 'organize', 'ok': True, 'copied': counts['copied'],
+                       'missing': counts['missing']})
+      except Exception as exc:
+        print('整理视图更新失败（原始备份不受影响），请手动整理查看详情。%s' % type(exc).__name__,
+              flush=True)
+        emit_status({'type': 'organize', 'ok': False, 'copied': 0, 'missing': 0})
 
   # BACKUP-CHAT
   elif options.action == 'backup-chat':
@@ -3259,6 +3979,7 @@ def run_action(backup_service=None, backup_progress=None):
       userId='me', includeSpamTrash=options.spamtrash, q=options.gmail_search,
       fields='nextPageToken,messages/id')
     estimate_count = len(messages_to_process)
+    get_quota_limiter()._maybe_emit(force=True)
     print("%s,%s" % (options.email, estimate_count))
 
   # PURGE #
@@ -3417,8 +4138,7 @@ if __name__ == '__main__':
     print('ERROR: GYB requires Python 3.7 or greater.')
     sys.exit(3)
   elif sys.version_info[1] >= 7:
-    sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
-    sys.stdin.reconfigure(encoding='utf-8', errors='backslashreplace')
+    configure_utf8_stdio()
   if sys.platform.startswith('win'):
     multiprocessing.freeze_support()
   try:

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" rx="208" fill="#122E4A"/>
+  <path fill="#1FA8A0" d="
+    M512 112
+    L832 232
+    Q864 244 864 280
+    V424
+    C864 640 736 808 512 912
+    C288 808 160 640 160 424
+    V280
+    Q160 244 192 232
+    Z"/>
+  <rect x="272" y="320" width="480" height="320" rx="48" fill="#FFFFFF"/>
+  <path fill="#122E4A" d="
+    M272 368
+    L512 512
+    L752 368
+    V444
+    L532 576
+    Q512 588 492 576
+    L272 444
+    Z"/>
+</svg>

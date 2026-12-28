@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="halo-base" gradientUnits="userSpaceOnUse" x1="184" y1="0" x2="828" y2="1024">
+      <stop stop-color="#123B5B"/>
+      <stop offset=".48" stop-color="#0E1E52"/>
+      <stop offset="1" stop-color="#2C1764"/>
+    </linearGradient>
+    <radialGradient id="halo-light" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="587">
+      <stop offset=".09" stop-color="#276DFF" stop-opacity="0"/>
+      <stop offset=".635" stop-color="#367DFF" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#5545FB" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="halo-ring" gradientUnits="userSpaceOnUse" x1="280" y1="179" x2="743" y2="844">
+      <stop stop-color="#DEFFF9"/>
+      <stop offset=".32" stop-color="#6BFBFF"/>
+      <stop offset=".67" stop-color="#72A0FF"/>
+      <stop offset="1" stop-color="#DBB0FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="220" fill="url(#halo-base)"/>
+  <rect width="1024" height="1024" rx="220" fill="url(#halo-light)"/>
+  <path fill="url(#halo-ring)" fill-rule="evenodd" d="
+    M512 136 A376 376 0 1 1 512 888 A376 376 0 1 1 512 136 Z
+    M312 318 H712 Q769 318 790 360 L551 514
+    Q512 540 473 514 L234 360 Q255 318 312 318 Z
+    M224 438 L433 574 Q512 626 591 574 L800 438
+    V618 Q800 706 712 706 H312 Q224 706 224 618 Z"/>
+</svg>

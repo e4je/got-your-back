@@ -54,6 +54,9 @@ docs/_build/
 
 # Project specific
 *.cfg
+*.cfg.invalid-*
+operator-login.bin
+.gyb-credential-*
 nobrowser.txt
 GYB-GMail-Backup-*/
 lastcheck.txt
@@ -76,6 +79,7 @@ privatekey.p12
 # GUI development
 .venv/
 gui-settings.json
+quota-window/
 
 # Built-in OAuth client: build machine only, never commit
 embedded_client_secrets.json

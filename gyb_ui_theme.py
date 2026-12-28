@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QSpinBox, QStyle, QStyleOptionComboBox, QStyleOptionSpinBox,
-    QTableView, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStyle, QStyleOptionComboBox,
+    QStyleOptionSpinBox, QTableView, QVBoxLayout, QWidget,
 )
 
 CANVAS = "#F5F7FA"
@@ -98,6 +102,59 @@ def nav_icon(name: str) -> QIcon:
     return result
 
 
+# MailVault brand mark: gradient folded-band "M" (modern option 1, chosen
+# 2026-12-27). The SVG ships as a bundled data file in the frozen build
+# (sys._MEIPASS/assets/...) and lives in ./assets in a source checkout.
+# assets/mailvault.ico is generated from the same SVG for the exe icon.
+BRAND_ICON_SVG = "mailvault-icon-modern-1.svg"
+
+
+def _brand_svg_path() -> Path | None:
+    roots = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    roots.append(Path(__file__).resolve().parent)
+    roots.append(Path(os.getcwd()))
+    for root in roots:
+        candidate = root / "assets" / BRAND_ICON_SVG
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def brand_pixmap(size: int) -> QPixmap:
+    path = _brand_svg_path()
+    if path is not None:
+        renderer = QSvgRenderer(str(path))
+        if renderer.isValid():
+            image = QPixmap(size * 3, size * 3)
+            image.fill(Qt.transparent)
+            image.setDevicePixelRatio(3)
+            painter = QPainter(image)
+            renderer.render(painter, QRectF(0, 0, size, size))
+            painter.end()
+            return image
+    # Asset missing (stripped checkout): fall back to the stroke glyph so
+    # the window still gets a mark instead of a blank icon.
+    return pixmap("brand", SURFACE, size)
+
+
+def brand_icon() -> QIcon:
+    result = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        result.addPixmap(brand_pixmap(size))
+    return result
+
+
+def brand_label(size: int = 40) -> QLabel:
+    image = QLabel()
+    image.setPixmap(brand_pixmap(size))
+    image.setAlignment(Qt.AlignCenter)
+    image.setFixedSize(size, size)
+    return image
+
+
 def _chevron(widget, option, control, part, *, up=False, enabled=True):
     # QSS replaces the native button face. Use Qt's own hit rectangle for
     # the glyph so mouse, keyboard and accessibility behaviour stay native.
@@ -184,8 +241,7 @@ class Banner(QFrame):
         self.row.setContentsMargins(16, 12, 16, 12)
         self.row.setSpacing(12)
         self.symbol = QLabel()
-        self.message = label(text, "message")
-        self.message.setWordWrap(True)
+        self.message = WrappedLabel(text, "message")
         self.row.addWidget(self.symbol)
         self.row.addWidget(self.message, 1)
         self.set_state(state)
@@ -230,7 +286,9 @@ def button(text: str, role: str = "", icon: str | None = None) -> QPushButton:
     widget.setCursor(Qt.PointingHandCursor)
     if icon:
         color = {"primary": SURFACE, "danger": DANGER, "ghost": BLUE}.get(role, MUTED)
-        widget.setIcon(QIcon(pixmap(icon, color, 16)))
+        symbol = QIcon(pixmap(icon, color, 16))
+        symbol.addPixmap(pixmap(icon, SUBTLE, 16), QIcon.Disabled)
+        widget.setIcon(symbol)
         widget.setIconSize(QSize(16, 16))
     return widget
 
@@ -289,10 +347,16 @@ def metric(title: str, icon: str, tone: str = "") -> tuple[QFrame, QLabel]:
     layout.setContentsMargins(16, 12, 16, 12)
     layout.setSpacing(4)
     heading = QHBoxLayout()
-    heading.addWidget(label(title, "statLabel"), 1)
+    title_label = label(title, "statLabel")
+    title_label.setMinimumWidth(0)
+    title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    heading.addWidget(title_label, 1)
     heading.addWidget(icon_label(icon, TONES[tone][0] if tone else SUBTLE, 16))
     layout.addLayout(heading)
     value = label("—", "statValue")
+    value.setMinimumWidth(0)
+    value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    frame.setMinimumWidth(0)
     value.setProperty("state", tone)
     layout.addWidget(value)
     return frame, value
@@ -340,7 +404,7 @@ QLabel#versionChip {{ color: {MUTED}; font-size: 12px; }}
 QLabel#authPill {{ background: {TINT}; color: {BLUE}; border-radius: 13px;
     font-size: 12px; font-weight: 600; padding: 4px 12px; min-height: 18px; }}
 QFrame#sidebar {{ background: {NAVY}; }}
-QLabel#logo {{ background: {BLUE}; border-radius: 10px; }}
+QLabel#logo {{ background: transparent; }}
 QLabel#brandName {{ color: white; font-size: 17px; font-weight: 600; }}
 QLabel#brandSubtitle, QLabel#sidebarFoot {{ color: #A6BDD3; font-size: 12px; }}
 QLabel.navGroup {{ color: #99B4CE; font-size: 12px; font-weight: 600; padding: 14px 12px 4px; }}
@@ -379,7 +443,7 @@ QPushButton#primary:focus {{ border: 2px solid #003D77; padding: 4px 13px; }}
 QPushButton:disabled, QPushButton#danger:disabled {{
     background: {CANVAS}; border-color: {BORDER}; color: {SUBTLE}; }}
 QPushButton#ghost:disabled {{ color: {SUBTLE}; background: transparent; }}
-QPushButton#primary:disabled {{ color: white; background: #99BADB; border-color: #99BADB; }}
+QPushButton#primary:disabled {{ color: {MUTED}; background: #E5ECF4; border-color: {BORDER}; }}
 QPushButton#nav {{ background: transparent; color: #D3E1EF; padding: 8px 14px;
     text-align: left; font-size: 14px; min-height: 24px; border-radius: 7px;
     border: 1px solid transparent; border-left: 3px solid transparent; }}
@@ -420,9 +484,9 @@ QSlider::handle:horizontal {{ background: {SURFACE}; border: 2px solid {BLUE}; b
 QSlider::handle:horizontal:focus {{ background: {TINT}; border-color: {PRESSED}; }}
 QProgressBar {{ border: none; background: #E5ECF4; min-height: 8px; max-height: 8px; border-radius: 4px; }}
 QProgressBar::chunk {{ background: {BLUE}; border-radius: 4px; }}
-QProgressBar#quotaBar::chunk {{ background: {SUCCESS}; }}
-QProgressBar#quotaBar[state="warn"]::chunk {{ background: {WARNING}; }}
-QProgressBar#quotaBar[state="bad"]::chunk {{ background: {DANGER}; }}
+QProgressBar[state="ok"]::chunk {{ background: {SUCCESS}; }}
+QProgressBar[state="warn"]::chunk {{ background: {WARNING}; }}
+QProgressBar[state="bad"]::chunk {{ background: {DANGER}; }}
 
 QTableView {{ background: white; alternate-background-color: #F9FBFD;
     border: 1px solid {BORDER}; border-radius: 6px; selection-background-color: {TINT};
@@ -450,5 +514,6 @@ for state, (foreground, background) in TONES.items():
     QSS += f"""
     QLabel#authPill[state="{state}"], QFrame.banner[state="{state}"] {{
         background: {background}; color: {foreground}; }}
-    QLabel.statValue[state="{state}"], QLabel.message[state="{state}"] {{ color: {foreground}; }}
+    QLabel.statValue[state="{state}"], QLabel.message[state="{state}"],
+    QLabel.hint[state="{state}"], QLabel#percent[state="{state}"] {{ color: {foreground}; }}
     """

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 import gyb_ui_theme as ui
-from gyb_directory import write_directory_csv
+from gyb_directory import valid_email, write_directory_csv
 
 
 def _enabled(user: dict) -> bool:
@@ -61,7 +61,10 @@ class DirectoryPage(QWidget):
         self.profiles.setToolTip("逐个查询 Gmail，每个邮箱需额外请求一次。可随时停止查询。")
         fields.addWidget(self.profiles)
         info.addLayout(fields)
-        self.status = ui.WrappedLabel("请先在「账号与授权」中配置服务账号，再用管理员邮箱登录。")
+        self.admin_hint = ui.WrappedLabel(role="message")
+        info.addWidget(self.admin_hint)
+        self.status = ui.WrappedLabel(
+            "首次查询前，请在「账号与授权」页用操作者账号完成授权。")
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         info.addWidget(self.status)
 
@@ -121,7 +124,7 @@ class DirectoryPage(QWidget):
         inventory.addWidget(self.table, 1)
 
         self.empty_button = ui.button("", icon="users")
-        self.admin.textChanged.connect(self._update_empty_button)
+        self.admin.textChanged.connect(self._update_query_controls)
         self.empty_button.clicked.connect(self._begin_query)
         self.empty = ui.empty_state("users", "获取邮箱名单后，可在这里筛选用户并加入批量导出。",
                                     self.empty_button)
@@ -132,21 +135,33 @@ class DirectoryPage(QWidget):
         inventory.addWidget(self.no_results, 1)
 
         footer = QHBoxLayout()
-        note = ui.label("仅勾选的邮箱会加入批量导出。切换筛选条件会保留勾选。", "hint")
-        note.setWordWrap(True)
-        footer.addWidget(note, 1)
+        self.selection_note = ui.WrappedLabel(role="message")
+        footer.addWidget(self.selection_note, 1)
         self.send = ui.button("加入批量导出", "primary", "plus")
         self.send.clicked.connect(lambda: self.selected.emit(self._checked()))
         footer.addWidget(self.send)
         inventory.addLayout(footer)
         self.set_busy(False)
 
-    def _update_empty_button(self) -> None:
-        action = "获取邮箱名单" if self.admin_email() else "填写管理员邮箱"
-        self.empty_button.setText("正在查询…" if self._busy else action)
+    def _update_query_controls(self) -> None:
+        email = self.admin_email()
+        valid = valid_email(email)
+        self.fetch_button.setEnabled(valid and not self._busy)
+        self.fetch_button.setText("正在查询…" if self._busy else "获取组织邮箱")
+        action = self.fetch_button.text()
+        hint = ""
+        if not valid and not self._busy:
+            action = "更正管理员邮箱" if email else "填写管理员邮箱"
+            hint = ("邮箱格式有误，请输入完整地址，例如 admin@example.com。"
+                    if email else "请填写有权读取组织用户清单的管理员邮箱。")
+        self.empty_button.setText(action)
+        self.admin_hint.setText(hint)
+        self.admin_hint.setVisible(bool(hint))
+        ui.set_state(self.admin_hint, "warn" if email and hint else "")
+        self.admin.setAccessibleDescription(hint)
 
     def _begin_query(self) -> None:
-        if self.admin_email():
+        if self.fetch_button.isEnabled():
             self.fetch_button.click()
         else:
             self.admin.setFocus()
@@ -172,9 +187,9 @@ class DirectoryPage(QWidget):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
-        for widget in (self.admin, self.profiles, self.fetch_button, self.empty_button):
+        for widget in (self.admin, self.profiles, self.empty_button):
             widget.setEnabled(not busy)
-        self._update_empty_button()
+        self._update_query_controls()
         self.cancel_button.setVisible(busy)
         self.cancel_button.setEnabled(busy)
         self._update_count()
@@ -200,7 +215,7 @@ class DirectoryPage(QWidget):
                     if column == 0:
                         item.setCheckState(Qt.CheckState.Unchecked)
                     elif column == 2:
-                        item.setForeground(QColor(ui.SUCCESS if _enabled(user) else ui.WARNING))
+                        item.setForeground(QColor(ui.SUCCESS if _enabled(user) else ui.AMBER_TEXT))
                     self.table.setItem(row, column, item)
                 self._show_profile(row, user)
         self._filter()
@@ -253,8 +268,15 @@ class DirectoryPage(QWidget):
     def _update_count(self) -> None:
         total = len(self.users)
         visible = sum(not self.table.isRowHidden(row) for row in range(total))
-        count = len(self._checked())
+        checked = self._checked()
+        count = len(checked)
+        hidden = (sum(self.table.isRowHidden(self._rows[email]) for email in checked)
+                  if visible < total else 0)
         self.count.setText(f"显示 {visible:,} / {total:,}   ·   已勾选 {count:,}")
+        self.selection_note.setText(
+            f"将加入全部 {count:,} 个已勾选邮箱，其中 {hidden:,} 个不在当前筛选结果中。"
+            if hidden else "仅勾选的邮箱会加入批量导出。切换筛选条件会保留勾选。")
+        ui.set_state(self.selection_note, "warn" if hidden else "")
         self.table.setVisible(visible > 0)
         self.empty.setVisible(total == 0)
         self.no_results.setVisible(total > 0 and visible == 0)

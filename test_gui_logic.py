@@ -150,6 +150,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(e.kind, "network")
         self.assertIn("open_settings", e.actions)
 
+    def test_wrong_backup_folder_is_not_an_auth_or_network_error(self):
+        for message, code, kind in (
+                ("This backup folder should only be used with the original account", 5, "folder_mismatch"),
+                ("This database schema is too old", 4, "database_version")):
+            self.assertEqual(logic.classify_error(message, code, logic.MODE_KEYLESS).kind, kind)
+
 
 class QuotaGuiTests(unittest.TestCase):
     def test_quota_args_passed_to_core(self):
@@ -266,6 +272,16 @@ class SettingsTests(unittest.TestCase):
         env = logic.proxy_env(s, "p@ss")
         self.assertEqual(env["HTTPS_PROXY"], "http://u:p%40ss@127.0.0.1:8080")
         self.assertEqual(logic.proxy_env(settings()), {})
+
+    def test_pasted_proxy_url_is_not_saved_on_window_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = logic.save_settings(settings(proxy_host="http://a:private@host"), Path(tmp))
+            self.assertNotIn("private", path.read_text(encoding="utf-8"))
+
+    def test_credential_filename_cannot_escape_config_directory(self):
+        for email in ("../person@domain.com", "C:\\user@domain.com", "/home/user@domain.com"):
+            self.assertTrue(logic.validate_settings(settings(email=email), "authorize", True))
+            self.assertEqual(logic.default_backup_folder(email), logic.default_backup_folder(""))
 
 
 class EmbeddedClientTests(unittest.TestCase):
@@ -404,6 +420,17 @@ class EmbeddedClientTests(unittest.TestCase):
             self.assertEqual(result.invalidated_credentials, [])
             self.assertTrue(cfg.exists())
 
+    def test_upstream_shortened_client_id_keeps_personal_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            embedded = self.write_client(
+                tmp, "embedded_client_secrets.json", "same-id.apps.googleusercontent.com")
+            cfg = Path(tmp) / "user@example.com.cfg"
+            cfg.write_text(json.dumps({"client_id": "same-id"}), encoding="utf-8")
+            result = logic.stage_client_secrets("", Path(tmp), embedded)
+            self.assertFalse(result.invalidated_credentials)
+            self.assertTrue(logic.credential_matches_client(
+                Path(tmp), "user@example.com", "same-id.apps.googleusercontent.com"))
+
     def test_validate_personal_with_and_without_embedded(self):
         s = settings(mode=logic.MODE_PERSONAL, client_secrets_path="")
         self.assertEqual(
@@ -434,3 +461,150 @@ class EmbeddedClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProxyProbeTests(unittest.TestCase):
+    def test_all_google_hosts_probed_separately(self):
+        from unittest.mock import patch
+        settings = logic.GuiSettings(proxy_type="http", proxy_host="127.0.0.1",
+                                     proxy_port=11808)
+        seen = []
+
+        def fake(proxy, target, timeout):
+            self.assertEqual((proxy.proxy_host, proxy.proxy_port), ("127.0.0.1", 11808))
+            seen.append(target)
+            ok = target != "admin.googleapis.com"
+            return ok, "" if ok else "代理拒绝连接"
+
+        with patch.object(logic, "_proxy_connect_ok", side_effect=fake):
+            ok, message = logic.test_proxy(settings)
+        self.assertFalse(ok)
+        self.assertEqual(seen, ["gmail.googleapis.com",
+                                "admin.googleapis.com",
+                                "iamcredentials.googleapis.com",
+                                "oauth2.googleapis.com"])
+        self.assertIn("admin.googleapis.com：不可达", message)
+        self.assertIn("gmail.googleapis.com：可达", message)
+        with patch.object(logic, "_proxy_connect_ok", return_value=(True, "")):
+            ok, message = logic.test_proxy(settings)
+        self.assertTrue(ok)
+        self.assertIn("四个接口均连通", message)
+
+    def test_proxy_auth_and_tls_failures_do_not_reveal_secrets(self):
+        import httplib2
+        import socks
+        import ssl
+        from unittest.mock import patch
+        self.assertIsNone(logic.decode_proxy_info(None))
+        for kind, code in (("http", socks.HTTP), ("socks5", socks.SOCKS5)):
+            settings = logic.GuiSettings(proxy_type=kind, proxy_host="127.0.0.1",
+                                         proxy_port=1080, proxy_username="u@example.org")
+            password = "p@ss:%40"
+            with patch.object(httplib2, "HTTPSConnectionWithTimeout") as factory:
+                connection = factory.return_value
+                connection.connect.side_effect = [None, ssl.SSLError(password), None, None]
+                ok, message = logic.test_proxy(settings, proxy_password=password)
+            self.assertFalse(ok)
+            self.assertIn("admin.googleapis.com：不可达", message)
+            self.assertIn("iamcredentials.googleapis.com：可达", message)
+            self.assertNotIn(password, message)
+            self.assertNotIn("u@example.org", message)
+            self.assertEqual(connection.close.call_count, 4)
+            self.assertTrue(factory.call_args.kwargs["ca_certs"].endswith("cacerts.pem"))
+            proxy = factory.call_args.kwargs["proxy_info"]
+            self.assertEqual(proxy.proxy_type, code)
+            self.assertEqual(proxy.proxy_user, "u@example.org")
+            self.assertEqual(proxy.proxy_pass, password)
+
+    def test_wrong_proxy_type_is_named_when_other_protocol_answers(self):
+        # 2026-12-27 field case: HTTP selected for 127.0.0.1:11808, all
+        # three hosts unreachable, browser fine via another route. The
+        # message must say the port speaks SOCKS5, not just "unreachable".
+        import socks
+        from unittest.mock import patch
+        settings = logic.GuiSettings(proxy_type="http", proxy_host="127.0.0.1",
+                                     proxy_port=11808)
+
+        def fake(proxy, target, timeout):
+            if proxy.proxy_type == socks.SOCKS5:
+                return True, ""
+            return False, "代理拒绝连接"
+
+        with patch.object(logic, "_proxy_connect_ok", side_effect=fake):
+            ok, message = logic.test_proxy(settings)
+        self.assertFalse(ok)
+        self.assertIn("不可达（代理拒绝连接）", message)
+        self.assertIn("这个端口实际是 SOCKS5 代理", message)
+        self.assertIn("把代理类型改成 SOCKS5", message)
+
+    def test_failure_reasons_classified_without_exception_text(self):
+        import socket
+        import ssl
+        import socks
+        cases = [
+            (ConnectionRefusedError("secret"), "连不上代理端口"),
+            (socks.ProxyConnectionError("secret"), "连不上代理端口"),
+            (socks.HTTPError("403: secret"), "代理拒绝连接（CONNECT 403）"),
+            (FileNotFoundError("secret"), "本地证书文件缺失"),
+            (ssl.SSLCertVerificationError("secret"), "TLS 证书验证失败"),
+            (ssl.SSLError("secret"), "TLS 握手失败"),
+            (socket.timeout("secret"), "连接超时"),
+        ]
+        for exc, expected in cases:
+            self.assertEqual(logic._proxy_failure_reason(exc), expected)
+
+    def test_missing_ca_bundle_is_classified_not_raised(self):
+        # Frozen-exe field case: httplib2's default CA path dangled
+        # (certifi data not shipped) and connection construction raised
+        # FileNotFoundError before any network I/O, killing the probe
+        # thread.  It must surface as a classified unreachable reason.
+        import httplib2
+        from unittest.mock import patch
+        settings = logic.GuiSettings(proxy_type="http", proxy_host="127.0.0.1",
+                                     proxy_port=11808)
+        with patch.object(httplib2, "HTTPSConnectionWithTimeout",
+                          side_effect=FileNotFoundError("secret")):
+            ok, message = logic.test_proxy(settings)
+        self.assertFalse(ok)
+        self.assertIn("不可达（本地证书文件缺失）", message)
+        self.assertNotIn("secret", message)
+
+    def test_wrapped_pysocks_connect_code_is_recovered(self):
+        # Real PySocks negotiation wraps HTTPError in GeneralProxyError
+        # via socket_err; the CONNECT code must survive classification.
+        import socks
+        for code in (403, 407, 502):
+            inner = socks.HTTPError(f"{code}: secret")
+            outer = socks.GeneralProxyError("secret", inner)
+            self.assertEqual(logic._proxy_failure_reason(outer),
+                             f"代理拒绝连接（CONNECT {code}）")
+        timeout_inner = TimeoutError("secret")
+        outer = socks.GeneralProxyError("secret", timeout_inner)
+        self.assertEqual(logic._proxy_failure_reason(outer), "连接超时")
+
+    def test_no_proxy_setting_ignores_environment_proxy(self):
+        import os
+        from unittest.mock import patch
+        settings = logic.GuiSettings(proxy_type="none")
+        with patch.dict(os.environ,
+                        {"HTTPS_PROXY": "http://127.0.0.1:11111"}):
+            self.assertIsNone(logic.gui_proxy_info(settings))
+
+    def test_bundled_ca_certs_and_env(self):
+        import os
+        from unittest.mock import patch
+        ca = logic.bundled_ca_certs()
+        self.assertTrue(ca and ca.endswith("cacerts.pem"))
+        with patch.dict(os.environ, {}, clear=True):
+            logic.ensure_ca_env()
+            self.assertEqual(os.environ["HTTPLIB2_CA_CERTS"], ca)
+            self.assertEqual(os.environ["SSL_CERT_FILE"], ca)
+
+    def test_invalid_proxy_config_returns_a_safe_result(self):
+        for host, port in (("127.0.0.1", 70000), ("127.0.0.1", "abc"),
+                           ("user:secret@localhost", 1234)):
+            settings = logic.GuiSettings(proxy_type="http", proxy_host=host, proxy_port=port)
+            ok, message = logic.test_proxy(settings)
+            self.assertFalse(ok)
+            self.assertIn("代理", message)
+            self.assertNotIn("secret", message)

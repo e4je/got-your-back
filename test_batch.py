@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gyb_batch import (
-    AVERAGE_BYTES, RESERVE_BYTES, RETRY_DELAYS, STATE_FILENAME, Batch, mailbox_folder,
+    AVERAGE_BYTES, RESERVE_BYTES, RETRY_DELAYS, STATE_FILENAME, Batch, batch_lock, mailbox_folder,
 )
 
 
@@ -173,6 +173,148 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(restored.jobs[self.a].status, "queued")
         self.assertEqual(restored.jobs[self.a].exported, 1)
 
+    def test_remove_from_cancelled_batch_keeps_files_and_resumes_only_remaining_jobs(self):
+        self.backup(self.a, 19)
+        view = self.root / "整理视图" / self.a / "邮件.eml"
+        view.parent.mkdir(parents=True)
+        view.write_bytes(b"view")
+        batch = Batch(self.root, [self.a, self.b])
+        batch.resume()
+        a, b = batch.take(100)
+        a.total = a.exported = 19
+        batch.finish(self.a, 0, True, "", 101)
+        b.total, b.exported = 209, 81
+        batch.pause("cancelled", 110)
+        batch.save()
+        Batch.remove_saved(self.root, self.a, tuple(batch.jobs))
+        remaining = Batch.load(self.root)
+        self.assertEqual(list(remaining.jobs), [self.b])
+        self.assertEqual(remaining.status, "cancelled")
+        self.assertFalse(remaining.finished)
+        self.assertEqual((remaining.jobs[self.b].exported, remaining.jobs[self.b].total), (81, 209))
+        report = self.root / "report.csv"
+        remaining.report(report)
+        with report.open(encoding="utf-8-sig", newline="") as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual((row["邮箱"], row["已导出"]), (self.b, "81"))
+        remaining.resume()
+        self.assertEqual([j.email for j in remaining.take(200)], [self.b])
+        self.assertTrue(a.has_backup(self.root))
+        self.assertEqual(view.read_bytes(), b"view")
+
+    def test_remove_last_pending_and_failed_jobs_recomputes_terminal_status(self):
+        self.backup(self.a)
+        batch = Batch(self.root, [self.a, self.b, self.c])
+        batch.resume()
+        a, b, c = batch.take(100)
+        a.total = a.exported = 1
+        batch.finish(self.a, 0, True, "", 101)
+        b.retries = 3
+        batch.finish(self.b, 1, False, "导出失败", 102)
+        batch.finish(self.c, 1, False, "暂时无法连接", 103)
+        batch.pause("cancelled")
+        path = batch.save()
+        batch = Batch.remove_saved(self.root, c.email, tuple(batch.jobs))
+        self.assertEqual(batch.status, "failed")
+        batch = Batch.remove_saved(self.root, b.email, tuple(batch.jobs))
+        self.assertEqual((batch.status, Batch.load(self.root).status), ("completed", "completed"))
+        self.assertIsNone(Batch.remove_saved(self.root, a.email, tuple(batch.jobs)))
+        self.assertFalse(path.exists())
+        self.assertIsNone(Batch.load(self.root))
+        self.assertTrue(a.has_backup(self.root))
+
+    def test_remove_only_selected_retry_reopens_deferred_queue(self):
+        batch = Batch(self.root, [self.a, self.b])
+        batch.jobs[self.a].status = "failed"
+        batch.resume(failed_only=True)
+        batch.pause("paused")
+        batch.save()
+        batch = Batch.remove_saved(self.root, self.a, tuple(batch.jobs))
+        self.assertFalse(batch.finished)
+        self.assertTrue(Batch.load(self.root).jobs[self.b].selected)
+        batch.resume()
+        self.assertEqual([j.email for j in batch.take(100)], [self.b])
+
+    def test_remove_requires_exclusive_lock_current_roster_and_atomic_write(self):
+        batch = Batch(self.root, [self.a, self.b])
+        path = batch.save()
+        saved = path.read_bytes()
+        with batch_lock(self.root), self.assertRaises(SystemExit):
+            Batch.remove_saved(self.root, self.a, tuple(batch.jobs))
+        with self.assertRaises(ValueError):
+            Batch.remove_saved(self.root, self.a, (self.a,))
+        with patch("gyb_batch.os.replace", side_effect=OSError("private")), self.assertRaises(OSError):
+            Batch.remove_saved(self.root, self.a, tuple(batch.jobs))
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_resume_classifies_missing_paths_before_any_write_or_login(self):
+        import gyb_batch_core as core
+        from gyb_batch import RECOVERY_HINTS
+
+        root = self.root / "批量导出"
+        events = []
+        session = core.Session(lambda name, **data: events.append((name, data)))
+        self.addCleanup(session.pool.shutdown)
+        settings = core.logic.GuiSettings(mode=core.logic.MODE_KEYLESS,
+                                          impersonate_service_account="sa@p.iam.gserviceaccount.com")
+        command = dict(action="batch", root=str(root), settings=settings.to_dict(), admin="")
+        for issue in ("missing_folder", "missing_state", "unreadable"):
+            if issue == "missing_state":
+                root.mkdir()
+            elif issue == "unreadable":
+                (root / STATE_FILENAME).write_text("private", encoding="utf-8")
+            with self.subTest(issue=issue), patch.object(session, "login") as login, \
+                    patch.object(Batch, "save") as save, patch.object(Batch, "disk_check") as disk:
+                with self.assertRaises(core.TaskError) as error:
+                    session.run_batch(command, settings)
+                self.assertEqual(str(error.exception), RECOVERY_HINTS[issue][1])
+                session.execute(command)
+                event, result = events[-1]
+                self.assertEqual((event, result["recovery_issue"]), ("end", issue))
+                self.assertTrue(result["warning"])
+                self.assertEqual(result["message"], str(error.exception))
+                self.assertNotIn("private", result["message"])
+                self.assertEqual(root.exists(), issue != "missing_folder")
+                login.assert_not_called()
+                disk.assert_not_called()
+                save.assert_not_called()
+
+    def test_recheck_notice_and_reschedule_only_affected_mailboxes(self):
+        import gyb_batch_core as core
+        from gyb_batch import RECHECK_HINT, RECHECK_REASON
+
+        batch = Batch(self.root, [self.a, self.b, self.c])
+        batch.resume()
+        for job in batch.take(100):
+            self.backup(job.email)
+            job.total = job.exported = 1
+            batch.finish(job.email, 0, True, "", 101)
+        batch.save()
+        (mailbox_folder(self.root, self.a) / "0.eml").unlink()
+        (mailbox_folder(self.root, self.b) / "msg-db.sqlite").unlink()
+        events = []
+        session = core.Session(lambda name, **data: events.append((name, data)))
+        self.addCleanup(session.pool.shutdown)
+        with patch.object(session, "login", side_effect=core.Stopped), self.assertRaises(core.Stopped):
+            session.run_batch(dict(root=str(self.root), admin=""), core.logic.GuiSettings())
+        self.assertIn(("notice", dict(message=RECHECK_HINT)), events)
+        restored = Batch.load(self.root)
+        for job in (restored.jobs[self.a], restored.jobs[self.b]):
+            self.assertEqual((job.status, job.exported, job.reason), ("queued", 0, RECHECK_REASON))
+        self.assertEqual(restored.jobs[self.c].status, "completed")
+
+    def test_deleted_after_loading_is_not_recreated_by_save_or_disk_check(self):
+        root = self.root / "lost"
+        path = Batch(root, [self.a]).save()
+        batch = Batch.load(root)
+        path.unlink()
+        root.rmdir()
+        for operation in (batch.disk_check, batch.save):
+            with self.assertRaises(OSError):
+                operation()
+            self.assertFalse(root.exists())
+
     def test_resume_skips_verified_backup_but_not_missing_database(self):
         batch = Batch(self.root, [self.a, self.b, self.c])
         batch.resume()
@@ -204,6 +346,65 @@ class BatchTests(unittest.TestCase):
                 data["jobs"][self.a].update(updates)
                 path.write_text(json.dumps(data), encoding="utf-8")
                 self.assertEqual(Batch.load(self.root).jobs[self.a].status, "queued")
+
+    def test_resume_checks_active_originals_not_archived_mail_or_organized_links(self):
+        batch = Batch(self.root, [self.a])
+        batch.resume()
+        job, = batch.take(100)
+        job.total = job.exported = 1
+        batch.finish(self.a, 0, True, "", 101)
+        batch.save()
+        self.backup(self.a, 2)
+        folder = mailbox_folder(self.root, self.a)
+        with closing(sqlite3.connect(folder / "msg-db.sqlite")) as conn:
+            conn.executescript("""
+                ALTER TABLE messages ADD COLUMN message_filename TEXT;
+                UPDATE messages SET message_filename = '2025/1/1/' || message_num || '.eml';
+                CREATE TABLE sync_active(uid TEXT PRIMARY KEY, size INTEGER);
+                INSERT INTO sync_active VALUES ('1', 1);
+            """)
+        date = folder / "2025" / "1" / "1"
+        date.mkdir(parents=True)
+        original = date / "1.eml"
+        (folder / "1.eml").rename(original)
+        # The first UID has left Gmail. Its archived file is not required.
+        self.assertEqual(Batch.load(self.root).status, "completed")
+        (folder / "0.eml").rename(date / "0.eml")
+        view = folder / "整理视图" / self.a / "收件箱"
+        view.mkdir(parents=True)
+        link = view / "2025-01-01_无主题_1.eml"
+        try:
+            os.link(original, link)
+        except OSError:
+            link.write_bytes(original.read_bytes())
+        original.unlink()
+        recovered = Batch.load(self.root)
+        self.assertEqual(recovered.jobs[self.a].status, "queued")
+        self.assertFalse(recovered.jobs[self.a].complete)
+        original.write_bytes(b"wrong size")
+        self.assertFalse(job.has_backup(self.root))
+        original.write_bytes(b"x")
+        self.assertTrue(job.has_backup(self.root))
+
+    def test_legacy_resume_does_not_count_embedded_view(self):
+        batch = Batch(self.root, [self.a])
+        job = batch.jobs[self.a]
+        job.total = job.exported = 1
+        job.exit_code, job.complete = 0, True
+        self.backup(self.a)
+        folder = mailbox_folder(self.root, self.a)
+        view = folder / "整理视图"
+        view.mkdir()
+        (folder / "0.eml").rename(view / "0.eml")
+        self.assertFalse(job.has_backup(self.root))
+        with closing(sqlite3.connect(folder / "msg-db.sqlite")) as conn:
+            conn.executescript("""
+                ALTER TABLE messages ADD COLUMN message_filename TEXT;
+                UPDATE messages SET message_filename = '0.eml';
+            """)
+        self.assertFalse(job.has_backup(self.root))
+        (folder / "0.eml").write_bytes(b"x")
+        self.assertTrue(job.has_backup(self.root))
 
     def test_invalid_state_and_mailbox_paths(self):
         batch = Batch(self.root, [self.a])
@@ -254,6 +455,7 @@ class BatchTests(unittest.TestCase):
         batch.finish(self.a, 0, True, "", 104)
         b.retries = 3
         b.precheck_error = "预检超时"
+        b.failure_detail = "邮件 abc12345… Gmail 接口返回错误，HTTP 400（第 1 次尝试）"
         batch.finish(self.b, 20, False, "下载失败", 105)
         path = self.root / "report.csv"
         batch.report(path)
@@ -262,7 +464,37 @@ class BatchTests(unittest.TestCase):
             header, good, bad = csv.reader(stream)
         self.assertEqual(header[0], "邮箱")
         self.assertEqual(good[:6], [self.a, "10", "10", "4096", "4", "已完成"])
-        self.assertEqual(bad[5:], ["失败", "3", "下载失败", "预检超时"])
+        self.assertEqual(bad[5:], ["失败", "3", "下载失败", "预检超时",
+                                   "邮件 abc12345… Gmail 接口返回错误，HTTP 400（第 1 次尝试）"])
         batch.report(path, failed_only=True)
         with path.open(encoding="utf-8-sig", newline="") as stream:
             self.assertEqual(list(csv.reader(stream)), [header, bad])
+
+    def test_report_replaces_existing_link_without_writing_to_original(self):
+        batch = Batch(self.root, [self.a])
+        original = self.root / "original.eml"
+        report = self.root / "批量导出报告.csv"
+        for link in (os.link, os.symlink):
+            with self.subTest(link=link.__name__):
+                report.unlink(missing_ok=True)
+                original.write_bytes(b"original")
+                try:
+                    link(original, report)
+                except OSError as exc:
+                    self.skipTest(str(exc))
+                batch.report(report)
+                self.assertEqual(original.read_bytes(), b"original")
+                self.assertFalse(report.samefile(original))
+                self.assertIn(self.a, report.read_text(encoding="utf-8-sig"))
+
+    def test_report_failure_keeps_previous_csv_and_cleans_temporary_file(self):
+        batch = Batch(self.root, [self.a])
+        path = self.root / "批量导出报告.csv"
+        path.write_bytes(b"previous report")
+        for operation in ("fsync", "replace"):
+            with self.subTest(operation=operation), \
+                 patch("gyb_batch.os." + operation, side_effect=OSError("disk failure")):
+                with self.assertRaises(OSError):
+                    batch.report(path)
+                self.assertEqual(path.read_bytes(), b"previous report")
+                self.assertEqual(list(self.root.iterdir()), [path])

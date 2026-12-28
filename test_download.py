@@ -91,7 +91,7 @@ class TestDownload(unittest.TestCase):
                        'c': http_error(404, 'notFound')}
         self.download('abcd')
         self.assertEqual(self.events, [(1000, list('abcd')), (1075, ['a', 'b'])])
-        self.assertEqual(self.failed, {'c'})
+        self.assertEqual(self.failed, set())  # 404 = deleted, skipped not failed
         self.assertEqual(self.limiter.total_units, 360)
         self.assertIn('backed up 1 of 4', self.log.getvalue())
         self.assertIn('backed up 3 of 4', self.log.getvalue())

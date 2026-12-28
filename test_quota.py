@@ -1,6 +1,13 @@
 """Headless tests for core quota limiting / retry classification."""
 
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import gyb
 
@@ -151,6 +158,137 @@ class RetryTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gyb.SetupOptionParser(
                 ["--email", "a@b.com", "--quota-profile", "custom"])
+
+
+class QuotaPersistenceTests(unittest.TestCase):
+    def test_window_survives_new_process_and_expires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = gyb.quota_window_path(tmp, "He@Riniba.top")
+            self.assertEqual(path, gyb.quota_window_path(tmp, " he@riniba.top "))
+            self.assertNotEqual(path, gyb.quota_window_path(tmp, "other@example.org"))
+            wall = [100000.0]
+            first = gyb.QuotaLimiter(emit=lambda s: None, persist_path=path,
+                                     mailbox="he@riniba.top",
+                                     wall_clock=lambda: wall[0])
+            first.acquire(600)
+            wall[0] += 30
+            second = gyb.QuotaLimiter(emit=lambda s: None, persist_path=path,
+                                      mailbox="he@riniba.top",
+                                      wall_clock=lambda: wall[0])
+            self.assertEqual(second.used_window(), 600)
+            self.assertEqual(second.snapshot()["remaining_units"], 5400)
+            wall[0] += 31
+            third = gyb.QuotaLimiter(emit=lambda s: None, persist_path=path,
+                                     mailbox="he@riniba.top",
+                                     wall_clock=lambda: wall[0])
+            self.assertEqual(third.used_window(), 0)
+
+    def test_corrupt_window_file_degrades_to_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = gyb.quota_window_path(tmp, "a@example.org")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as handle:
+                handle.write("not json")
+            limiter = gyb.QuotaLimiter(emit=lambda s: None, persist_path=path,
+                                       mailbox="a@example.org")
+            self.assertEqual(limiter.used_window(), 0)
+            limiter.acquire(60)
+            self.assertEqual(limiter.used_window(), 60)
+
+    def test_immediate_restart_includes_batch_sent_after_small_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            path = gyb.quota_window_path(tmp, "a@example.org")
+            args = dict(clock=clock.time, sleep=clock.sleep, wall_clock=clock.time,
+                        persist_path=path, mailbox="a@example.org", emit=lambda s: None)
+            first = gyb.QuotaLimiter(**args)
+            first.acquire(5)
+            first.acquire(600)
+            self.assertLess(sum(clock.slept), 1)
+            # A killed worker may never get a chance to flush on exit.
+            second = gyb.QuotaLimiter(**args)
+            self.assertEqual(second.used_window(), 605)
+            self.assertEqual(second.total_units, 0)
+            self.assertNotIn("a@example.org", Path(path).read_text(encoding="utf-8"))
+            clock.now = 1060
+            self.assertEqual(second.used_window(), 600)
+
+    def test_lower_target_on_restart_cannot_wait_beyond_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            args = dict(clock=clock.time, sleep=clock.sleep, wall_clock=clock.time,
+                        persist_path=gyb.quota_window_path(tmp, "a@example.org"),
+                        emit=lambda s: None)
+            gyb.QuotaLimiter(**args).acquire(4800)
+            clock.now += 20
+            second = gyb.QuotaLimiter("custom", 100, 60, **args)
+            self.assertAlmostEqual(second.acquire(60), 40)
+            self.assertEqual(second.used_window(), 60)
+
+    def test_invalid_numeric_values_do_not_break_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            path = Path(gyb.quota_window_path(tmp, "a@example.org"))
+            path.parent.mkdir()
+            entries = [[999, 10**400], [999, True], [999, -2], [990, 5]]
+            path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+            limiter = gyb.QuotaLimiter(persist_path=path, clock=clock.time,
+                                       wall_clock=clock.time, emit=lambda s: None)
+            self.assertEqual(limiter.snapshot()["used_window"], 5)
+
+    def test_old_window_only_applies_to_matching_mailbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(gyb.quota_window_path(tmp, "a@example.org"))
+            path.parent.mkdir()
+            data = {"mailbox": "A@example.org", "entries": [[999, 5], [940, 60], [980, 1]]}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(gyb._load_quota_window(path, 1000, "a@example.org"),
+                             [(980, 1), (999, 5)])
+            self.assertEqual(gyb._load_quota_window(path, 1000, "b@example.org"), [])
+
+    def test_failed_replace_preserves_window_and_removes_temp_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            path = Path(gyb.quota_window_path(tmp, "a@example.org"))
+            limiter = gyb.QuotaLimiter(persist_path=path, clock=clock.time,
+                                       wall_clock=clock.time, emit=lambda s: None)
+            limiter.acquire(5)
+            previous = path.read_bytes()
+            clock.now += 2
+            with patch.object(gyb.os, "replace", side_effect=PermissionError):
+                limiter.acquire(60)
+            self.assertEqual(limiter.used_window(), 65)
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_short_count_reports_final_charge_and_keeps_mailboxes_separate(self):
+        service = Mock()
+        request = service.users().messages().list.return_value
+        request.methodId = "gmail.users.messages.list"
+        request.execute.return_value = {"messages": []}
+        events = []
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+             patch.multiple(gyb, create=True, options=None, gmail=None, _quota_limiter=None), \
+             patch.object(gyb, "doGYBCheckForUpdates"), \
+             patch.object(gyb, "buildGAPIServiceObject", return_value=service), \
+             patch.object(gyb, "emit_status", events.append):
+            for email, used in (("a@example.org", 5), ("b@example.org", 5), ("A@example.org", 10)):
+                events.clear()
+                gyb.main(["--email", email, "--action", "count", "--service-account",
+                          "--config-folder", tmp])
+                self.assertEqual(events[0]["used_window"], used - 5)
+                self.assertEqual(events[-1]["used_window"], used)
+                self.assertEqual(events[-1]["total_calls"], 1)
+
+    def test_count_cannot_replace_window_during_same_mailbox_backup(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.multiple(gyb, create=True, options=None, _quota_limiter=None), \
+             patch.object(gyb, "run_action") as run, \
+             gyb.export_lock("mail:locked@example.org"):
+            with self.assertRaisesRegex(SystemExit, "already in use"):
+                gyb.main(["--action", "count", "--email", "Locked@Example.org",
+                          "--config-folder", tmp])
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
