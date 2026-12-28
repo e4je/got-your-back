@@ -141,6 +141,20 @@ class BatchTests(unittest.TestCase):
         batch.resume()
         self.assertEqual([j.email for j in batch.take(202)], [self.b])
 
+    def test_terminal_batch_resume_reruns_all_incrementally(self):
+        batch = Batch(self.root, [self.a, self.b])
+        for job in batch.jobs.values():
+            job.status, job.total, job.exported, job.added = "completed", 10, 10, 3
+            job.sync_mode, job.complete, job.exit_code = "incremental", True, 0
+        batch.status = "completed"
+        batch.resume()
+        self.assertEqual(batch.status, "running")
+        self.assertEqual([j.email for j in batch.take(100)], [self.a, self.b])
+        for job in batch.jobs.values():
+            self.assertIsNone(job.total)
+            self.assertEqual((job.added, job.sync_mode, job.complete), (0, "", False))
+            self.assertEqual(job.exported, 10)
+
     def test_atomic_replace_and_failed_save_keeps_prior_batch(self):
         self.assertIsNone(Batch.load(self.root))
         batch = Batch(self.root, [self.a])

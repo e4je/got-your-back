@@ -1081,6 +1081,19 @@ class MainWindow(QMainWindow):
         self.quota_units_spin.setEnabled(
             profile == logic.QUOTA_PROFILE_CUSTOM)
 
+    def _update_backup_button_label(self) -> None:
+        """Completed/existing backup in this folder reruns incrementally."""
+        folder = self.folder_edit.text().strip()
+        email = self.email_edit.text().strip()
+        existing = bool(folder) and (Path(folder) / "msg-db.sqlite").is_file()
+        if not existing and folder:
+            saved = logic.load_export_state(folder)
+            existing = bool(saved and saved.status == "completed" and saved.email
+                            and saved.email.casefold() == email.casefold())
+        self.backup_button.setText("再次增量导出" if existing else "开始导出")
+        self.backup_button.setToolTip(
+            "增量核验已有备份，只补导新增或缺损邮件。" if existing else "")
+
     def _check_resume(self) -> None:
         if self.process is not None or not hasattr(self, "resume_box"):
             return
@@ -1089,6 +1102,7 @@ class MainWindow(QMainWindow):
         state = logic.detect_unfinished(folder, email)
         self.export_state = state
         self.backup_button.setVisible(state is None)
+        self._update_backup_button_label()
         if state is None:
             if not self.resume_box.isHidden():
                 self.resume_box.hide()
@@ -1636,6 +1650,7 @@ class MainWindow(QMainWindow):
         self._update_form_actions()
         self.cancel_button.hide()
         self.backup_button.setVisible(True)
+        self._update_backup_button_label()
         self.progress = logic.Progress()
         self._update_progress_ui()
         self._update_quota_ui()
@@ -1842,6 +1857,8 @@ class MainWindow(QMainWindow):
             if warning:
                 ui.set_state(self.progress_status, "warn")
             self.resume_box.setVisible(False)
+            self.backup_button.setVisible(True)
+            self._update_backup_button_label()
             QMessageBox.information(self, "导出完成",
                                     f"{summary}。{reconcile}。保存目录为 {self.folder_edit.text()}{warning}")
         elif action in ("authorize", "check-service-account"):

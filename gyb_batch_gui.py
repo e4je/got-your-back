@@ -590,8 +590,12 @@ class BatchPage(QWidget):
                 self.set_status(RECHECK_HINT)
             elif status == "cancelled":
                 self.set_status("此批次已取消。可以查看报告或继续导出。")
-            elif status in ("completed", "failed"):
-                self.set_status("此目录有批次记录。导入或粘贴名单可开始新批次。")
+            elif status == "completed":
+                self.set_status("此批次已完成。点击「再次增量导出」只补新增邮件；"
+                                "导入或粘贴名单可开始新批次。")
+            elif status == "failed":
+                self.set_status("此批次已结束但有失败邮箱。点击「再次增量导出」重新核验全部邮箱，"
+                                "或「仅重试失败邮箱」只处理失败项。")
             else:
                 self.set_status("检测到未完成批次。继续时会跳过已核验完成的邮箱，保留已有邮件。")
         self._render()
@@ -661,8 +665,12 @@ class BatchPage(QWidget):
         self.paste_button.setText("编辑名单" if self._draft else "粘贴名单")
         self.cancel_button.setVisible(self._busy)
         self.retry_button.setVisible(bool(failed) and not self._busy and status != "auth_required")
-        self.action.setVisible(self._busy or not batch or bool(pending) or status == "auth_required")
-        action = "暂停整批" if self._busy else "开始导出" if not batch else "继续导出"
+        self.action.setVisible(True)
+        terminal = bool(batch) and status in ("completed", "failed") and not pending
+        action = ("暂停整批" if self._busy else "开始导出" if not batch
+                  else "再次增量导出" if terminal else "继续导出")
+        self.action.setToolTip(
+            "按当前名单和目录增量核验，只补导新增或缺损邮件。" if terminal else "")
         if self.action.text() != action:
             self.action.setText(action)
             self.action.setIcon(ui.icon("pause" if self._busy else "play", ui.SURFACE))

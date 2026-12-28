@@ -124,6 +124,46 @@ class BatchPageTests(GuiTestCase):
         self.assertTrue(page.failures.isEnabled())
         self.assertEqual(page.values["failed"].text(), "1")
 
+    def test_terminal_batch_shows_incremental_rerun_button(self):
+        page = self.page
+        first, second = self.batch.jobs.values()
+        for job in (first, second):
+            job.status, job.total, job.exported = "completed", 10, 10
+        self.batch.status = "completed"
+        page.set_batch(self.batch.to_dict())
+        self.assertFalse(page.action.isHidden())
+        self.assertTrue(page.action.isEnabled())
+        self.assertEqual(page.action.text(), "再次增量导出")
+        self.assertIn("再次增量导出", page.status.text())
+        resume = Mock()
+        page.resume.connect(resume)
+        page.action.click()
+        resume.assert_called_once_with(str(self.root), False)
+        # Partial failure is terminal too; cancelled stays "继续导出".
+        second.status = "failed"
+        self.batch.status = "failed"
+        page.set_batch(self.batch.to_dict())
+        self.assertEqual(page.action.text(), "再次增量导出")
+        self.assertFalse(page.retry_button.isHidden())
+        second.status = "queued"
+        self.batch.status = "cancelled"
+        page.set_batch(self.batch.to_dict())
+        self.assertEqual(page.action.text(), "继续导出")
+
+    def test_completed_batch_resume_reruns_incrementally(self):
+        first, second = self.batch.jobs.values()
+        for job in (first, second):
+            job.status, job.total, job.exported, job.added = "completed", 10, 10, 3
+            job.sync_mode, job.complete, job.exit_code = "incremental", True, 0
+        self.batch.status = "completed"
+        self.batch.resume()
+        self.assertEqual(self.batch.status, "running")
+        self.assertEqual([j.email for j in self.batch.take(100)], self.emails)
+        for job in (first, second):
+            self.assertIsNone(job.total)
+            self.assertEqual((job.added, job.sync_mode, job.complete), (0, "", False))
+            self.assertEqual(job.exported, 10)  # kept as local preview
+
     def test_progress_unknown_and_reconciled_totals(self):
         page = self.page
         first, second = self.batch.jobs.values()
@@ -289,6 +329,19 @@ class MainWindowTests(GuiTestCase):
         page.set_batch(batch.to_dict())
         self.assertIn("已取消", page.state.text())
         return page, batch
+
+    def test_single_backup_button_label_reflects_existing_backup(self):
+        window = self.window
+        folder = self.root / "single"
+        folder.mkdir()
+        window.email_edit.setText("a@example.org")
+        window.folder_edit.setText(str(folder))
+        window._check_resume()
+        self.assertEqual(window.backup_button.text(), "开始导出")
+        (folder / "msg-db.sqlite").write_bytes(b"")
+        window._check_resume()
+        self.assertFalse(window.backup_button.isHidden())
+        self.assertEqual(window.backup_button.text(), "再次增量导出")
 
     def test_resume_deleted_folder_keeps_only_draft_and_start_entry(self):
         from PySide6.QtWidgets import QMessageBox

@@ -382,8 +382,26 @@ class Batch:
                    for job in self.jobs.values())
 
     def resume(self, failed_only: bool = False) -> None:
-        """Keep the current retry subset across pauses, including login renewal."""
+        """Keep the current retry subset across pauses, including login renewal.
+
+        A batch whose jobs are all terminal (completed/failed) reruns as an
+        incremental pass over the full roster: workers reconcile against the
+        existing backup and only fetch new or missing mail.
+        """
         if self.status == "running":
+            return
+        if (not failed_only and self.jobs and all(
+                job.status in ("completed", "failed") for job in self.jobs.values())):
+            for job in self.jobs.values():
+                job.status, job.selected = "queued", True
+                job.retries = job.retry_at = 0
+                job.reason = job.failure_detail = job.precheck_error = ""
+                job.total = None
+                job.added = job.failed = 0
+                job.sync_mode = ""
+                job.complete, job.exit_code = False, None
+                job.started_at = job.ended_at = job.attempt_at = job.elapsed = 0
+            self.status = "running"
             return
         if failed_only or self.finished:
             # Restore the full queue when a retry-only pass has ended. If
