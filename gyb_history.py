@@ -1,6 +1,7 @@
 """Mailbox-scoped Gmail history checkpoints. Archived EML and UIDs are never removed."""
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -110,6 +111,30 @@ def ensure_tables(db):
                        ('reason', 'TEXT'), ('attempts', 'INTEGER')):
         if name not in columns:
             db.execute(f'ALTER TABLE backup_failures ADD COLUMN {name} {kind}')
+    # A 404 means Gmail no longer has the message. Remember it so history
+    # replays and full listings never request or report it again.
+    db.execute('''CREATE TABLE IF NOT EXISTS deleted_messages (
+        uid TEXT PRIMARY KEY, deleted_at TEXT NOT NULL)''')
+
+
+def tombstoned(db):
+    ensure_tables(db)
+    return {uid for uid, in db.execute('SELECT uid FROM deleted_messages')}
+
+
+def record_deleted(db, uids):
+    """Persist 404 tombstones; return the UIDs newly recorded."""
+    ensure_tables(db)
+    stamp = datetime.now(timezone.utc).isoformat()
+    new = set()
+    for uid in uids:
+        cursor = db.execute(
+            'INSERT OR IGNORE INTO deleted_messages(uid, deleted_at) VALUES (?, ?)',
+            (uid, stamp))
+        if cursor.rowcount:
+            new.add(uid)
+        db.execute('DELETE FROM backup_failures WHERE uid=?', (uid,))
+    return new
 
 
 def journal(db, changes):
@@ -126,13 +151,14 @@ def signature(path):
 
 def scan_local(db, folder, changes):
     """Stat unchanged active files. Only suspect files need a fresh SHA-256."""
-    candidates = changes.touched.copy()
+    gone = tombstoned(db)
+    candidates = {uid: None for uid in changes.touched if uid not in gone}
     count = size = 0
     for uid, filename, length, mtime, ctime in db.execute('''
             SELECT a.uid, message_filename, size, mtime_ns, ctime_ns
             FROM sync_active a LEFT JOIN uids USING(uid)
             LEFT JOIN messages USING(message_num)'''):
-        if uid in changes.deleted or uid in candidates:
+        if uid in gone or uid in changes.deleted or uid in candidates:
             continue
         try:
             if filename and signature(os.path.join(folder, filename)) == (length, mtime, ctime):
@@ -147,7 +173,11 @@ def scan_local(db, folder, changes):
 
 def finish(db, scope, changes, full, files, excluded, failed, details=None, skipped=()):
     """Commit membership and cursor together, after all mail commits."""
+    skipped = set(skipped)
     with db:
+        record_deleted(db, skipped)
+        gone = tombstoned(db)
+        failed = set(failed) - gone
         db.execute('DELETE FROM backup_failures')
         details = details or {}
         db.executemany(
@@ -160,10 +190,10 @@ def finish(db, scope, changes, full, files, excluded, failed, details=None, skip
             db.execute('DELETE FROM sync_active')
         else:
             db.executemany('DELETE FROM sync_active WHERE uid=?',
-                           ((uid,) for uid in changes.deleted | excluded | set(skipped)))
+                           ((uid,) for uid in changes.deleted | excluded | skipped | gone))
         db.executemany('INSERT OR REPLACE INTO sync_active VALUES (?,?,?,?)',
                        ((uid, *sig) for uid, sig in files.items()
-             if uid not in excluded and uid not in set(skipped)))
+             if uid not in excluded and uid not in skipped and uid not in gone))
         db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)',
                        [('history_id', changes.cursor), ('history_scope', scope),
                         ('history_count', str(db.execute('SELECT count(*) FROM sync_active').fetchone()[0]))])

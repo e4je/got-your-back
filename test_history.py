@@ -271,6 +271,39 @@ class HistoryTests(unittest.TestCase):
         self.backup({"historyId": "120", "history": [record(120, "messagesDeleted", "c")]})
         self.assertFalse(self.fetched())
 
+    def test_404_tombstone_survives_replay_and_full_listing(self):
+        self.backup()
+        self.data["c"] = http_error(404, "notFound")
+        self.data["d"] = {"raw": "!?"}
+        page = {"historyId": "130", "history": [record(120, "messagesAdded", "cd")]}
+        # d fails, so the cursor stays and the page replays next run; c must
+        # be tombstoned now and neither requested nor reported again.
+        with self.assertRaises(SystemExit) as stop:
+            self.backup(page)
+        self.assertEqual(stop.exception.code, 20)
+        self.assertEqual(self.cursor(), "100")
+        tombstone = self.rows("SELECT uid, deleted_at FROM deleted_messages")
+        self.assertEqual([uid for uid, _ in tombstone], ["c"])
+        self.assertTrue(tombstone[0][1])
+        self.assertEqual(self.rows("SELECT uid FROM backup_failures"), [("d",)])
+        self.assertEqual(self.log.getvalue().count("邮件已不存在"), 1)
+        self.data.clear()
+        self.log.seek(0)
+        self.log.truncate()
+        self.backup(page)
+        self.assertEqual(self.fetched(), [("d", "raw")])
+        self.assertNotIn("邮件已不存在", self.log.getvalue())
+        self.assertEqual(self.cursor(), "130")
+        self.assertFalse(self.rows("SELECT uid FROM backup_failures"))
+        # Full reconciliation listing c again: still silent, no request.
+        self.profile = "300"
+        self.ids = ["a", "c", "d"]
+        self.backup(http_error(404, "unfamiliarReason"))
+        self.assertIn("messages.list", [m for m, _ in self.calls])
+        self.assertFalse(self.fetched())
+        self.assertNotIn("邮件已不存在", self.log.getvalue())
+        self.assertEqual(self.cursor(), "300")
+
     def test_corrupt_or_repeated_history_never_advances(self):
         self.backup()
         for pages in (({},), ({"historyId": "99"},),

@@ -2844,9 +2844,12 @@ def read_batch(ids, kind, save, failed, progress, details=None, skipped=None):
         status, reason, _ = http_details(error)
         if status == 404:
           # Listed a moment ago, gone now: retrying cannot bring it back.
+          # Tombstone it immediately so a replayed history page or a later
+          # full listing neither requests nor reports it again.
           if skipped is not None:
             skipped.add(uid)
-          _message_failure(uid, 'deleted', attempt, details, 404, reason)
+          if sqlconn is not None and gyb_history.record_deleted(sqlconn, [uid]):
+            _message_failure(uid, 'deleted', attempt, details, 404, reason)
           continue
         decision = retry_decision(status, reason)
         if decision == 'retry':
@@ -2898,6 +2901,10 @@ def read_batch(ids, kind, save, failed, progress, details=None, skipped=None):
 
 
 def download_messages(ids, kind, failed, committed=None, *, saved_uid=None, excluded=None, details=None, skipped=None):
+  if sqlconn is not None:
+    gone = gyb_history.tombstoned(sqlconn)
+    if gone:
+      ids = [uid for uid in ids if uid not in gone]
   limiter = get_quota_limiter()
   method = 'gmail.users.messages.get'
   if kind == 'refresh':
@@ -3010,6 +3017,10 @@ def _backup_mailbox(settings, backup_progress):
   except gyb_history.InvalidHistory as exc:
     systemErrorExit(20, '%s，未更新同步位置，请重新导出。' % exc)
   gyb_history.journal(sqlconn, changes)
+  # 404 tombstones are silently dropped from history replays and listings.
+  tombstoned = gyb_history.tombstoned(sqlconn)
+  if tombstoned:
+    candidates = {uid: None for uid in candidates if uid not in tombstoned}
   mode = 'full' if full else 'incremental'
   total = already + len(candidates)
   failed = set()
