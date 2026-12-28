@@ -318,6 +318,30 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((job.status, job.exported, job.reason), ("queued", 0, RECHECK_REASON))
         self.assertEqual(restored.jobs[self.c].status, "completed")
 
+    def test_account_profiles_success_failure_and_login_failure(self):
+        import gyb_batch_core as core
+        events = []
+        session = core.Session(lambda name, **data: events.append((name, data)))
+        self.addCleanup(session.pool.shutdown)
+        class Operator:
+            def profile(self, email, stop):
+                if email.startswith("bad"):
+                    raise RuntimeError("private detail")
+                return (120, 80) if email.startswith("a@") else (90, 70)
+        session.operator = Operator()
+        message = session.account_profiles(
+            {"emails": ["a@example.org", "bad@example.org", "b@example.org", "a@example.org"]})
+        rows = {d["email"]: d for name, d in events if name == "account_profile"}
+        self.assertEqual(rows["a@example.org"]["messages"], 120)
+        self.assertEqual(rows["b@example.org"]["messages"], 90)
+        self.assertIsNone(rows["bad@example.org"]["messages"])
+        self.assertTrue(rows["bad@example.org"]["error"])
+        self.assertNotIn("private", rows["bad@example.org"]["error"])
+        self.assertIn("失败 1 个", message)
+        events.clear()
+        session.account_profiles_login_failed({"emails": ["a@example.org"]})
+        self.assertIn("尚未登录", events[0][1]["error"])
+
     def test_deleted_after_loading_is_not_recreated_by_save_or_disk_check(self):
         root = self.root / "lost"
         path = Batch(root, [self.a]).save()

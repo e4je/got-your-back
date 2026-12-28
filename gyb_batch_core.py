@@ -210,6 +210,48 @@ class Session:
             for future in pending:
                 future.cancel()
 
+    def account_profiles_login_failed(self, command):
+        emails = list(dict.fromkeys(
+            e.strip().lower() for e in command.get("emails", [])
+            if isinstance(e, str) and directory.valid_email(e.strip())))
+        error = "尚未登录或登录已失效，请到「账号与授权」页重新授权后再刷新。"
+        for n, email in enumerate(emails, 1):
+            self.emit("account_profile", email=email, messages=None, error=error,
+                      count=n, total=len(emails), failed=n)
+        return f"Gmail 封数刷新失败：{error}"
+
+    def account_profiles(self, command):
+        emails = list(dict.fromkeys(
+            e.strip().lower() for e in command.get("emails", [])
+            if isinstance(e, str) and directory.valid_email(e.strip())))
+        done, failed = set(), 0
+        try:
+            for n, (email, messages, _threads, error) in enumerate(
+                    self.profiles(emails, 8), 1):
+                done.add(email)
+                failed += bool(error)
+                self.emit("account_profile", email=email, messages=messages,
+                          error=error, count=n, total=len(emails), failed=failed)
+        except (LoginRequired, DailyLimit, TaskError, Stopped) as exc:
+            if isinstance(exc, LoginRequired):
+                error = "尚未登录或登录已失效，请到「账号与授权」页重新授权后再刷新。"
+            elif isinstance(exc, DailyLimit):
+                error = "Gmail 每日配额已耗尽，暂时无法查询封数。"
+            elif isinstance(exc, Stopped):
+                error = "查询已停止。"
+            else:
+                error = str(exc)
+            remaining = [e for e in emails if e not in done]
+            for offset, email in enumerate(remaining, 1):
+                failed += 1
+                self.emit("account_profile", email=email, messages=None,
+                          error=error, count=len(done) + offset,
+                          total=len(emails), failed=failed)
+            if isinstance(exc, Stopped):
+                raise
+        return (f"Gmail 封数刷新完成：共 {len(emails)} 个邮箱，失败 {failed} 个。"
+                if emails else "没有可查询的邮箱。")
+
     def inventory(self, command):
         self.notice("正在读取组织目录…")
         try:
@@ -385,6 +427,14 @@ class Session:
             if command["action"] == "directory":
                 self.login(settings, admin, command.get("config_dir"))
                 message = self.inventory(command)
+            elif command["action"] == "accounts":
+                try:
+                    self.login(settings, admin, command.get("config_dir"))
+                except (LoginRequired, TaskError):
+                    # Per-row errors instead of a modal: the local list stays usable.
+                    message = self.account_profiles_login_failed(command)
+                else:
+                    message = self.account_profiles(command)
             else:
                 root = Path(command["root"]).expanduser().resolve()
                 with batch_lock(root):

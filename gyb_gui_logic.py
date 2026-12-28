@@ -476,10 +476,10 @@ def validate_settings(
             and settings.quota_units_per_minute * settings.quota_target_percent < 6000):
         problems.append("自定义上限乘以目标利用率后须至少为 60 单位，才能下载一封完整邮件。")
     operator_login = action == "authorize" and settings.mode == MODE_KEYLESS
-    if (not operator_login and action not in ("batch", "directory")
+    if (not operator_login and action not in ("batch", "directory", "accounts")
             and not EMAIL_RE.fullmatch((settings.email or "").strip())):
         problems.append("请填写有效的邮箱地址。")
-    if action in ("batch", "directory") and settings.mode != MODE_KEYLESS:
+    if action in ("batch", "directory", "accounts") and settings.mode != MODE_KEYLESS:
         return ["请在「账号与授权」选择 Workspace 无密钥只读模式。"]
     if action == "batch" and not (settings.batch_folder or "").strip():
         problems.append("请选择批量保存目录。")

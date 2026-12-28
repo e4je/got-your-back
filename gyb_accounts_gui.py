@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (
 )
 
 import gyb_ui_theme as ui
-from gyb_accounts import AccountRecord, delete_account, scan_accounts
+from gyb_accounts import AccountRecord, delete_account, gmail_difference, scan_accounts
+from gyb_directory import valid_email
 
 
 def _size(n: int) -> str:
@@ -25,6 +26,7 @@ def _size(n: int) -> str:
 
 class AccountsPage(QWidget):
     deleted = Signal(object)  # AccountRecord, after successful deletion
+    refresh_gmail = Signal(object)  # unique valid emails, queried via batch core
     _scanned = Signal(object)
     _delete_done = Signal(object, str)
 
@@ -35,15 +37,22 @@ class AccountsPage(QWidget):
         self.single_folder = ""
         self.single_email = ""
         self._busy = False
+        self._gmail_busy = False
+        self.gmail_results: dict[str, tuple[int | None, str, float]] = {}
+        self._gmail_pending: set[str] = set()
+        self._gmail_total = self._gmail_done = self._gmail_failed = 0
         layout = ui.page_layout(self)
         self.refresh_button = ui.button("刷新", "primary", "refresh")
         self.refresh_button.clicked.connect(self.refresh)
+        self.gmail_button = ui.button("刷新 Gmail 封数", icon="refresh")
+        self.gmail_button.setToolTip("逐个邮箱查询 Gmail 当前总封数（每箱 1 单位配额），使用已记住的登录。")
+        self.gmail_button.clicked.connect(self._refresh_gmail)
         self.delete_button = ui.button("删除所选账号", "danger", "close")
         self.delete_button.setToolTip("删除该邮箱全部本地邮件与记录，不可恢复。")
         self.delete_button.clicked.connect(self._delete_selected)
         layout.addLayout(ui.page_heading(
             "本地已导出账号", "查看各邮箱本地备份统计；删除后可重新全量导出。",
-            self.delete_button, self.refresh_button))
+            self.delete_button, self.gmail_button, self.refresh_button))
         card, body = ui.card()
         layout.addWidget(card, 1)
         row = QHBoxLayout()
@@ -58,14 +67,14 @@ class AccountsPage(QWidget):
         body.addLayout(row)
         self.summary = ui.WrappedLabel("点击刷新扫描本地已导出账号。")
         body.addWidget(self.summary)
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
-            ["邮箱", "来源", "已导出", "占用大小", "最后同步", "整理视图", "状态"])
+            ["邮箱", "来源", "Gmail 总封数", "已导出", "差额", "占用大小", "最后同步", "整理视图", "状态"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         ui.setup_table(self.table)
-        for col, width in enumerate((230, 90, 90, 100, 150, 80, 100)):
+        for col, width in enumerate((220, 90, 110, 90, 80, 100, 150, 80, 130)):
             self.table.setColumnWidth(col, width)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self._update_delete)
@@ -89,10 +98,11 @@ class AccountsPage(QWidget):
             self.refresh()
 
     def refresh(self) -> None:
-        if self._busy:
+        if self._busy or self._gmail_busy:
             return
         self._busy = True
         self.refresh_button.setEnabled(False)
+        self.gmail_button.setEnabled(False)
         self.summary.setText("正在扫描本地已导出账号…")
         root, single, email = self.path.text().strip(), self.single_folder, self.single_email
 
@@ -109,24 +119,87 @@ class AccountsPage(QWidget):
         self._busy = False
         self.refresh_button.setEnabled(True)
         self.records = list(records)
+        self._render()
+        self._update_delete()
+
+    def _render(self) -> None:
         self.table.setRowCount(len(self.records))
         for row, r in enumerate(self.records):
-            values = [
-                r.email, r.source,
-                f"{r.count:,} 封" if r.count is not None else "—",
-                _size(r.size),
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(r.modified)) if r.modified else "—",
-                "有" if r.organized else "无", r.status]
+            total, error, checked = self.gmail_results.get(r.email.lower(), (None, "", 0.0))
+            diff = gmail_difference(total, r.count)
+            gmail_text = ("查询失败" if error else f"{total:,} 封" if total is not None
+                          else "查询中…" if r.email.lower() in self._gmail_pending else "未查询")
+            values = [r.email, r.source, gmail_text,
+                      f"{r.count:,} 封" if r.count is not None else "—",
+                      f"{diff:+,} 封" if diff is not None else "—",
+                      _size(r.size),
+                      time.strftime("%Y-%m-%d %H:%M", time.localtime(r.modified)) if r.modified else "—",
+                      "有" if r.organized else "无", error or r.status]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(str(r.folder))
+                tip = str(r.folder)
+                if col == 2 and checked:
+                    tip = "查询时间：" + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(checked))
+                if col == 8 and error:
+                    tip = error
+                item.setToolTip(tip)
                 self.table.setItem(row, col, item)
-        total = sum(r.count or 0 for r in self.records)
-        size = sum(r.size for r in self.records)
-        self.summary.setText(
-            f"共 {len(self.records)} 个已导出账号，本地记录 {total:,} 封，占用 {_size(size)}。"
-            "统计只读本地数据库，不连接 Gmail。" if self.records else
-            "未找到已导出账号。确认批量保存目录后点击刷新。")
+        self.gmail_button.setEnabled(bool(self.records) and not self._busy and not self._gmail_busy)
+        if not self._gmail_busy:
+            times = [v[2] for v in self.gmail_results.values() if v[2]]
+            checked_text = ("Gmail 封数查询于 " + time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(max(times))) + "。"
+                if times else "点「刷新 Gmail 封数」可对照 Gmail 当前总数。")
+            total_count = sum(r.count or 0 for r in self.records)
+            size = sum(r.size for r in self.records)
+            self.summary.setText(
+                f"共 {len(self.records)} 个已导出账号，本地记录 {total_count:,} 封，占用 {_size(size)}。"
+                f"{checked_text}差额 = Gmail 总封数 − 已导出；已导出为本地记录，含 Gmail 中"
+                "已删除后仍保留的备份，两边口径不同，差额可能为负。" if self.records else
+                "未找到已导出账号。确认批量保存目录后点击刷新。")
+
+    def _refresh_gmail(self) -> None:
+        if self._busy or self._gmail_busy or not self.records:
+            return
+        emails, now = [], time.time()
+        for record in self.records:
+            email = record.email.strip().lower()
+            if not valid_email(email):
+                self.gmail_results[email] = (None, "邮箱格式无效，无法查询 Gmail 封数。", now)
+            elif email not in emails:
+                emails.append(email)
+        if not emails:
+            self._render()
+            return
+        self._gmail_busy = True
+        self._gmail_pending = set(emails)
+        self._gmail_total, self._gmail_done, self._gmail_failed = len(emails), 0, 0
+        self.refresh_button.setEnabled(False)
+        self._update_delete()
+        self._render()
+        self.summary.setText(f"正在刷新 Gmail 封数 0 / {len(emails)} 个邮箱…")
+        self.refresh_gmail.emit(emails)
+
+    def set_gmail_profile(self, email: str, messages, error: str) -> None:
+        email = email.strip().lower()
+        self.gmail_results[email] = (messages, error or "", time.time())
+        if email in self._gmail_pending:
+            self._gmail_pending.discard(email)
+            self._gmail_done += 1
+            self._gmail_failed += bool(error)
+        self._render()
+        if self._gmail_busy:
+            self.summary.setText(
+                f"正在刷新 Gmail 封数 {self._gmail_done} / {self._gmail_total} 个邮箱，"
+                f"其中 {self._gmail_failed} 个查询失败。")
+
+    def finish_gmail_refresh(self, message: str = "") -> None:
+        self._gmail_busy = False
+        self._gmail_pending.clear()
+        self.refresh_button.setEnabled(not self._busy)
+        self._render()
+        if message:
+            self.summary.setText(message)
         self._update_delete()
 
     def _selected(self) -> AccountRecord | None:
@@ -139,7 +212,7 @@ class AccountsPage(QWidget):
         record = self._selected()
         running = bool(record and record.email.lower() in self.running_emails)
         self.delete_button.setEnabled(
-            bool(record and record.deletable and not running and not self._busy))
+            bool(record and record.deletable and not running and not self._busy and not self._gmail_busy))
         self.delete_button.setToolTip(
             "该账号正在导出，请先暂停或等待完成。" if running else
             "删除该邮箱全部本地邮件与记录，不可恢复。Gmail 原件不受影响。")

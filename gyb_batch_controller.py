@@ -27,6 +27,7 @@ class BatchController(QObject):
         self.window = window
         self.page = window.batch_page
         self.directory = window.directory_page
+        self.accounts = window.accounts_page
         self.process = None
         self.active = ""
         self.authorized = False
@@ -37,6 +38,8 @@ class BatchController(QObject):
         self.editing = False
         self.stopping = False
         self.directory.fetch.connect(self.fetch)
+        self.accounts.refresh_gmail.connect(
+            lambda emails: self.submit("accounts", emails=list(emails)))
         self.directory.cancel.connect(lambda: self.stop("cancelled"))
         self.directory.selected.connect(self.add_emails)
         self.page.start.connect(self.start)
@@ -208,10 +211,14 @@ class BatchController(QObject):
         w = self.window
         if self.active or self.editing or w.process is not None or w.organizing:
             QMessageBox.information(w, "任务运行中", "请先暂停或等待当前任务完成。")
+            if action == "accounts":
+                self.accounts.finish_gmail_refresh("有任务正在运行，Gmail 封数未刷新。")
             return
         settings = w._collect_settings()
         if settings.mode != logic.MODE_KEYLESS:
             QMessageBox.information(w, "需要无密钥模式", "请在「账号与授权」选择 Workspace 无密钥只读模式。")
+            if action == "accounts":
+                self.accounts.finish_gmail_refresh("需要 Workspace 无密钥只读模式，Gmail 封数未刷新。")
             w._goto_page(1)
             return
         # Directory and roster jobs do not depend on the single-mailbox form.
@@ -223,9 +230,19 @@ class BatchController(QObject):
         problems = logic.validate_settings(settings, action)
         if problems:
             QMessageBox.warning(w, "请先完善配置", "\n".join(problems))
+            if action == "accounts":
+                self.accounts.finish_gmail_refresh("配置不完整，Gmail 封数未刷新。")
             w._goto_page(1 if not logic.SA_EMAIL_RE.fullmatch(settings.impersonate_service_account) else 2)
             return
         if not settings.remember_login:
+            if action == "accounts":
+                # Per-row label, no modal or browser authorization.
+                for email in options.get("emails", []):
+                    self.accounts.set_gmail_profile(
+                        email, None, "尚未登录，请到「账号与授权」页登录后再刷新。")
+                self.accounts.finish_gmail_refresh(
+                    "尚未登录，Gmail 封数未刷新。请到「账号与授权」页登录后再试。")
+                return
             QMessageBox.information(w, "尚未登录", "请到「账号与授权」页登录后再试。")
             w._goto_page(1)
             return
@@ -263,8 +280,8 @@ class BatchController(QObject):
 
     def _busy(self, action):
         self.active = action
-        self.page.setEnabled(action != "directory")
-        self.directory.setEnabled(action != "batch")
+        self.page.setEnabled(action not in ("directory", "accounts"))
+        self.directory.setEnabled(action not in ("batch", "accounts"))
         self.page.set_busy(action == "batch")
         self.directory.set_busy(action == "directory")
         self.window._set_running(bool(action))
@@ -274,7 +291,8 @@ class BatchController(QObject):
                        self.window.remember_login_check, self.window.stack.widget(2)):
             widget.setEnabled(not action)
         self.window.statusBar().showMessage(
-            {"directory": "正在获取组织邮箱", "batch": "正在批量导出"}.get(action, "就绪"))
+            {"directory": "正在获取组织邮箱", "batch": "正在批量导出",
+             "accounts": "正在刷新 Gmail 封数"}.get(action, "就绪"))
 
     def stop(self, status):
         if not self.active or self.stopping:
@@ -317,12 +335,17 @@ class BatchController(QObject):
             was_batch = self.active == "batch"
             self._status("已停止，原有数据已保留。" if self.stopping else
                          "核心进程已中断，请检查配置后重新启动任务。")
+            if self.active == "accounts":
+                self.accounts.finish_gmail_refresh("核心进程已中断，Gmail 封数刷新未完成。")
             self._busy("")
             if was_batch:
                 self.inspect(self.page.folder())
         self.window._refresh_auth_status()
 
     def _status(self, text):
+        if self.active == "accounts":
+            self.accounts.summary.setText(text)
+            return
         page = self.directory if self.active == "directory" else self.page
         page.set_status(text)
 
@@ -354,6 +377,9 @@ class BatchController(QObject):
                                        payload["threads"], payload["error"])
             self._status(f"正在统计邮件和会话数量，已查询 {payload['count']} / {payload['total']} 个邮箱，"
                          f"其中 {payload['failed']} 个查询失败。")
+        elif event == "account_profile":
+            self.accounts.set_gmail_profile(payload["email"], payload["messages"],
+                                            payload["error"])
         elif event == "state":
             self.page.set_batch(payload["batch"])
         elif event == "notice":
@@ -362,7 +388,10 @@ class BatchController(QObject):
                     any(key in payload["message"] for key in ("GiB", "诊断", "整理视图"))):
                 self.window._log(payload["message"])
         elif event == "end":
+            was_accounts = self.active == "accounts"
             self._status(payload["message"])
+            if was_accounts:
+                self.accounts.finish_gmail_refresh(payload["message"])
             self.window._log(payload["message"])
             self.authorized = payload["authorized"]
             if payload.get("login_required"):
@@ -371,7 +400,7 @@ class BatchController(QObject):
             self._busy("")
             if payload.get("recovery_issue"):
                 self.page.set_batch(None, payload["recovery_issue"])
-            if payload["warning"]:
+            if payload["warning"] and not was_accounts:
                 QMessageBox.warning(self.window, "任务提示", payload["message"])
                 if payload.get("login_required"):
                     self.window._goto_page(1)

@@ -16,6 +16,13 @@ from gyb_directory import valid_email
 ORGANIZED_DIR = "整理视图"
 
 
+def gmail_difference(gmail_total: int | None, exported: int | None) -> int | None:
+    """Gmail current total minus local records; either unknown stays unknown."""
+    if gmail_total is None or exported is None:
+        return None
+    return gmail_total - exported
+
+
 @dataclass
 class AccountRecord:
     email: str

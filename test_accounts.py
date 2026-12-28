@@ -7,7 +7,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from gyb_accounts import AccountRecord, delete_account, scan_accounts
+from gyb_accounts import AccountRecord, delete_account, gmail_difference, scan_accounts
 
 
 class AccountTests(unittest.TestCase):
@@ -56,6 +56,12 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(records["b@example.com"].status, "数据库损坏")
         self.assertIsNone(records["b@example.com"].count)
         self.assertEqual(records["c@example.com"].status, "无数据库")
+
+    def test_gmail_difference(self):
+        self.assertEqual(gmail_difference(120, 100), 20)
+        self.assertEqual(gmail_difference(90, 100), -10)  # deleted mail retained locally
+        self.assertIsNone(gmail_difference(None, 100))
+        self.assertIsNone(gmail_difference(120, None))
 
     def test_scan_single_folder(self):
         folder = self.mailbox("solo@example.com", 1)

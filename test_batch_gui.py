@@ -343,6 +343,31 @@ class MainWindowTests(GuiTestCase):
         page.set_context(str(self.root), "", "", set())
         self.assertTrue(page.delete_button.isEnabled())
 
+    def test_accounts_page_gmail_total_difference_and_failure(self):
+        from gyb_accounts import AccountRecord
+        page = self.window.accounts_page
+        records = [
+            AccountRecord("a@example.org", self.root / "a", self.root, "批量导出",
+                          100, 100, 1.0, False, "正常"),
+            AccountRecord("b@example.org", self.root / "b", self.root, "批量导出",
+                          100, 100, 1.0, False, "正常"),
+        ]
+        page._on_scanned(records)
+        self.assertEqual(page.table.item(0, 2).text(), "未查询")
+        page._gmail_busy = True
+        page._gmail_pending = {"a@example.org", "b@example.org"}
+        page._gmail_total = 2
+        page.set_gmail_profile("a@example.org", 90, "")
+        self.assertEqual(page.table.item(0, 2).text(), "90 封")
+        self.assertEqual(page.table.item(0, 4).text(), "-10 封")
+        self.assertIn("1 / 2", page.summary.text())
+        page.set_gmail_profile("b@example.org", None, "尚未登录，请重新授权。")
+        self.assertEqual(page.table.item(1, 2).text(), "查询失败")
+        self.assertIn("尚未登录", page.table.item(1, 8).text())
+        page.finish_gmail_refresh("Gmail 封数刷新完成。")
+        self.assertTrue(page.gmail_button.isEnabled())
+        self.assertIn("查询时间", page.table.item(0, 2).toolTip())
+
     def test_single_backup_button_label_reflects_existing_backup(self):
         window = self.window
         folder = self.root / "single"
