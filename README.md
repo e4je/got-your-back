@@ -111,7 +111,7 @@ python gyb.py --action count --email user@example.com --impersonate-service-acco
 python gyb.py --action backup --email user@example.com --impersonate-service-account $sa --local-folder ./user-backup
 ```
 
-打包 Windows 单文件 exe（需在 Windows 上执行）：
+每次 push 到 `main`，GitHub Actions 会在 Windows 上自动跑测试并构建，成品 `MailVault.zip` 在仓库 **Actions** 页对应运行的 Artifacts 里下载（保留 30 天），也可手动触发 Build MailVault 工作流。本地打包 Windows 单文件 exe（需在 Windows 上执行，先 `python tools/make_icon.py` 生成图标）：
 
 ```powershell
 pip install -r requirements.txt -r requirements-gui.txt pyinstaller
