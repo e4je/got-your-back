@@ -150,9 +150,13 @@ class TestDownload(unittest.TestCase):
                 self.assertTrue(args.spamtrash)
             if action == 'backup':
                 self.assertEqual(args.batch_size, 1)
-        settings.batch_mb = 16
-        self.assertEqual(gyb.SetupOptionParser(gui.build_core_args(
-            settings, 'backup', self.folder)).memory_limit, 16)
+        # Legacy saved batch sizing is ignored: always one message per request.
+        legacy = gui.GuiSettings.from_dict(
+            {**settings.to_dict(), 'batch_mb': 16})
+        args = gyb.SetupOptionParser(gui.build_core_args(
+            legacy, 'backup', self.folder))
+        self.assertEqual(args.batch_size, 1)
+        self.assertFalse(args.memory_limit)
         settings.quota_profile = 'custom'
         settings.quota_units_per_minute = 60
         with self.assertRaises(SystemExit):

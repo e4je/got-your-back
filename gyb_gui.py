@@ -670,13 +670,6 @@ class MainWindow(QMainWindow):
         self.quota_units_spin.setSingleStep(100)
         self.quota_units_spin.setSuffix(" 单位/分钟")
         quota_layout.addLayout(field_row("自定义上限", self.quota_units_spin))
-        self.batch_mb_spin = ui.SpinBox()
-        self.batch_mb_spin.setRange(0, 512)
-        self.batch_mb_spin.setSpecialValueText("逐封下载（推荐）")
-        self.batch_mb_spin.setSuffix(" MiB")
-        self.batch_mb_spin.setToolTip(
-            "按预估邮件大小拆批，需额外查询大小。大邮件单独下载，实际内存可能更高。")
-        quota_layout.addLayout(field_row("每批预估大小", self.batch_mb_spin))
         target_box = QWidget()
         target_row = QHBoxLayout(target_box)
         target_row.setContentsMargins(0, 0, 0, 0)
@@ -766,7 +759,6 @@ class MainWindow(QMainWindow):
         index = self.quota_profile_combo.findData(s.quota_profile)
         self.quota_profile_combo.setCurrentIndex(max(0, index))
         self.quota_units_spin.setValue(s.quota_units_per_minute)
-        self.batch_mb_spin.setValue(s.batch_mb)
         self.quota_target_spin.setValue(s.quota_target_percent)
         self.quota_target_slider.setValue(s.quota_target_percent)
         self.adaptive_quota_check.setChecked(s.adaptive_quota)
@@ -798,7 +790,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "quota_profile_combo"):
             s.quota_profile = self.quota_profile_combo.currentData() \
                 or logic.QUOTA_PROFILE_NEW
-            s.batch_mb = self.batch_mb_spin.value()
             s.quota_units_per_minute = self.quota_units_spin.value()
             s.quota_target_percent = self.quota_target_spin.value()
             s.adaptive_quota = self.adaptive_quota_check.isChecked()

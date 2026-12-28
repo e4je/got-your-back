@@ -124,7 +124,6 @@ class GuiSettings:
     proxy_username: str = ""
     # NOTE: proxy password is intentionally not a field; it is kept in
     # memory only for the current run.
-    batch_mb: int = 0  # 0 means one raw message per request
     quota_profile: str = QUOTA_PROFILE_NEW
     quota_units_per_minute: int = 6000   # only used by custom profile
     quota_target_percent: int = 80       # proactive throttle target
@@ -149,10 +148,6 @@ class GuiSettings:
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         clean = {k: v for k, v in (data or {}).items() if k in known}
         settings = cls(**clean)
-        try:
-            settings.batch_mb = max(0, min(512, int(settings.batch_mb)))
-        except (ValueError, TypeError):
-            settings.batch_mb = 0
         if settings.mode not in MODES:
             settings.mode = MODE_PERSONAL
         if settings.proxy_type not in ("none", "http", "socks5"):
@@ -568,10 +563,8 @@ def build_core_args(
             root = organize_root or (Path(settings.local_folder.strip())
                                      / "整理视图")
             args += ["--organize-view", str(root)]
-        if settings.batch_mb:
-            args += ["--memory-limit", str(settings.batch_mb)]
-        else:
-            args += ["--batch-size", "1"]
+        # Always one raw message per request; no user-facing batch sizing.
+        args += ["--batch-size", "1"]
     # Proactive quota throttling + statistics in the core.
     args += ["--quota-profile", settings.quota_profile,
              "--quota-target-percent", str(settings.quota_target_percent)]
