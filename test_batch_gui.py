@@ -330,6 +330,19 @@ class MainWindowTests(GuiTestCase):
         self.assertIn("已取消", page.state.text())
         return page, batch
 
+    def test_accounts_page_running_account_delete_disabled(self):
+        from gyb_accounts import AccountRecord
+        page = self.window.accounts_page
+        record = AccountRecord("a@example.org", self.root / "a@example.org",
+                               self.root, "批量导出", 3, 100, 1.0, False, "正常")
+        page.set_context(str(self.root), "", "", {"a@example.org"})
+        page._on_scanned([record])
+        page.table.selectRow(0)
+        self.assertFalse(page.delete_button.isEnabled())
+        self.assertIn("正在导出", page.delete_button.toolTip())
+        page.set_context(str(self.root), "", "", set())
+        self.assertTrue(page.delete_button.isEnabled())
+
     def test_single_backup_button_label_reflects_existing_backup(self):
         window = self.window
         folder = self.root / "single"

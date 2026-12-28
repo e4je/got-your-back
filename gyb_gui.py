@@ -53,6 +53,7 @@ import gyb_remember as remember
 from gyb_lock import directory_lock
 import gyb_ui_theme as ui
 from gyb_batch_controller import BatchController
+from gyb_accounts_gui import AccountsPage
 from gyb_batch_gui import BatchPage
 from gyb_directory_gui import DirectoryPage
 from gyb_gui_logic import GuiSettings
@@ -67,9 +68,10 @@ PAGES = (
     ("运行日志", "查看本次运行的任务记录和错误信息。", "terminal"),
     ("组织邮箱", "查询、筛选和导出 Google Workspace 邮箱清单。", "users"),
     ("批量导出", "管理邮箱名单，跟踪各邮箱的导出进度。", "layers"),
+    ("已导出账号", "查看本地已导出账号统计，删除后可重新导出。", "layers"),
 )
 IDLE_PROGRESS = "尚未开始。这里将显示邮件数量和导出进度。"
-NAV_GROUPS = (("导出", (0, 4, 5)), ("配置", (1, 2)), ("系统", (3,)))
+NAV_GROUPS = (("导出", (0, 4, 5, 6)), ("配置", (1, 2)), ("系统", (3,)))
 _SECRET_LINE = re.compile(
     r"(?i)\b(?:bearer|basic)\s+\S+|(?:access_token|refresh_token|id_token|client_secret|"
     r"authorization|assertion|password|[?&]code)[\"']?\s*[:=]|"
@@ -158,6 +160,9 @@ class MainWindow(QMainWindow):
         self.batch_page = BatchPage()
         self.stack.addWidget(self.directory_page)
         self.stack.addWidget(self.batch_page)
+        self.accounts_page = AccountsPage()
+        self.stack.addWidget(self.accounts_page)
+        self.accounts_page.deleted.connect(self._on_account_deleted)
         self.batch_page.open_directory.connect(lambda: self._goto_page(4))
         self.batch_page.organize.connect(self._organize_batch)
         self.stack.currentChanged.connect(self._sync_navigation)
@@ -294,6 +299,15 @@ class MainWindow(QMainWindow):
             self._refresh_quota_detection()
         elif index == 5:
             self._update_batch_quota()
+        elif index == 6 and hasattr(self, "accounts_page"):
+            running = {j["email"] for j in self.batch_page.model.rows
+                       if j.get("status") == "running"}
+            if self.process is not None and self.current_action == "backup":
+                running.add(self.email_edit.text().strip())
+            self.accounts_page.set_context(
+                self.batch_page.folder(), self.folder_edit.text().strip(),
+                self.email_edit.text().strip(), running)
+            self.accounts_page.refresh()
 
     def _page(self) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
@@ -1906,6 +1920,24 @@ class MainWindow(QMainWindow):
         handler = buttons.get(box.clickedButton())
         if handler:
             handler()
+
+    def _on_account_deleted(self, record) -> None:
+        self._log(f"已删除 {record.email} 的本地备份，Gmail 原件不受影响。")
+        self.statusBar().showMessage("已删除本地备份")
+        if record.source == "批量导出":
+            # Sync roster/batch state: the mailbox returns to not-exported.
+            try:
+                from gyb_batch import Batch
+                batch = Batch.load(Path(record.root))
+                if batch and record.email in batch.jobs:
+                    Batch.remove_saved(Path(record.root), record.email,
+                                       tuple(batch.jobs))
+            except Exception:
+                pass
+            if hasattr(self, "batch"):
+                self.batch.inspect(self.batch_page.folder())
+        self._update_backup_button_label()
+        self._check_resume()
 
     def _goto_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
