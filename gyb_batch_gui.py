@@ -47,7 +47,7 @@ class _Mailboxes(QAbstractTableModel):
 
     headers = ("邮箱", "状态", "已导出 / 总封数", "大小", "重试", "同步进度与说明")
     colors = {"completed": ui.SUCCESS, "running": ui.BLUE, "retrying": ui.AMBER_TEXT,
-              "failed": ui.DANGER, "queued": ui.MUTED}
+              "failed": ui.DANGER, "queued": ui.MUTED, "pending": ui.AMBER_TEXT}
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -590,6 +590,9 @@ class BatchPage(QWidget):
                 self.set_status(RECHECK_HINT)
             elif status == "cancelled":
                 self.set_status("此批次已取消。可以查看报告或继续导出。")
+            elif status == "pending":
+                self.set_status("有邮箱待增量（Gmail 封数多于本地）。点击「继续增量导出」"
+                                "只补新增邮件。")
             elif status == "completed":
                 self.set_status("此批次已完成。点击「再次增量导出」只补新增邮件；"
                                 "导入或粘贴名单可开始新批次。")
@@ -616,7 +619,7 @@ class BatchPage(QWidget):
             jobs = [dict(email=email, status="queued", backup_count=self._history.get(email))
                     for email in self._draft]
         counts = Counter(j["status"] for j in jobs)
-        counts["queued"] += counts["retrying"]
+        counts["queued"] += counts["retrying"] + counts["pending"]
         pending = counts["queued"] + counts["running"]
         failed = counts["failed"]
         status = batch["status"] if batch else "draft"
@@ -631,6 +634,7 @@ class BatchPage(QWidget):
             "daily_limit": ("每日配额已用完，重置后可继续", "warn"),
             "auth_required": ("需先到「账号与授权」登录", "bad"),
             "completed": ("已完成", "ok"),
+            "pending": ("待增量", "warn"),
             "failed": ("全部失败" if failed == len(jobs) else "部分失败", "bad"),
         }.get(status, ("未完成，可继续", "warn"))
         if self._busy and not batch:
@@ -668,7 +672,8 @@ class BatchPage(QWidget):
         self.action.setVisible(True)
         terminal = bool(batch) and status in ("completed", "failed") and not pending
         action = ("暂停整批" if self._busy else "开始导出" if not batch
-                  else "再次增量导出" if terminal else "继续导出")
+                  else "再次增量导出" if terminal
+                  else "继续增量导出" if status == "pending" else "继续导出")
         self.action.setToolTip(
             "按当前名单和目录增量核验，只补导新增或缺损邮件。" if terminal else "")
         if self.action.text() != action:

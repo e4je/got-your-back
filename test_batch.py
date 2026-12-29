@@ -155,6 +155,38 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((job.added, job.sync_mode, job.complete), (0, "", False))
             self.assertEqual(job.exported, 10)
 
+    def test_gmail_difference_marks_completed_pending_incremental(self):
+        batch = Batch(self.root, [self.a, self.b])
+        batch.resume()
+        for job in batch.take(100):
+            job.total = job.exported = 1
+            batch.finish(job.email, 0, True, "", 101)
+        self.backup(self.a)
+        self.backup(self.b)
+        batch.save()
+        marked = Batch.mark_pending_incremental(self.root, {self.a: 6835, self.b: -2})
+        self.assertEqual(marked.status, "pending")
+        self.assertEqual(marked.jobs[self.a].status, "pending")
+        self.assertEqual(marked.jobs[self.a].pending_diff, 6835)
+        # Reconciliation evidence is preserved, not reset.
+        self.assertEqual((marked.jobs[self.a].exported, marked.jobs[self.a].total,
+                          marked.jobs[self.a].complete), (1, 1, True))
+        self.assertEqual(marked.jobs[self.b].status, "completed")
+        # Persisted across reload, and resume runs only the pending mailbox.
+        restored = Batch.load(self.root)
+        self.assertEqual(restored.status, "pending")
+        restored.resume()
+        self.assertEqual([j.email for j in restored.take(200)], [self.a])
+        job = restored.jobs[self.a]
+        job.total = job.exported = 6836
+        restored.finish(self.a, 0, True, "", 201)
+        self.assertEqual(restored.jobs[self.a].status, "completed")
+        self.assertTrue(restored.finished)
+        # A later non-positive difference clears a pending mark.
+        Batch.mark_pending_incremental(self.root, {self.a: 5})
+        cleared = Batch.mark_pending_incremental(self.root, {self.a: 0})
+        self.assertEqual(cleared.jobs[self.a].status, "completed")
+
     def test_atomic_replace_and_failed_save_keeps_prior_batch(self):
         self.assertIsNone(Batch.load(self.root))
         batch = Batch(self.root, [self.a])

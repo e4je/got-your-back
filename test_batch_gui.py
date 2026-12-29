@@ -364,7 +364,11 @@ class MainWindowTests(GuiTestCase):
         page.set_gmail_profile("b@example.org", None, "尚未登录，请重新授权。")
         self.assertEqual(page.table.item(1, 2).text(), "查询失败")
         self.assertIn("尚未登录", page.table.item(1, 8).text())
+        page.path.setText(str(self.root))
+        emitted = []
+        page.gmail_differences.connect(lambda root, diffs: emitted.append((root, diffs)))
         page.finish_gmail_refresh("Gmail 封数刷新完成。")
+        self.assertEqual(emitted, [(str(self.root), {"a@example.org": -10})])
         self.assertTrue(page.gmail_button.isEnabled())
         self.assertIn("查询时间", page.table.item(0, 2).toolTip())
 

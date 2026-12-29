@@ -27,6 +27,7 @@ def _size(n: int) -> str:
 class AccountsPage(QWidget):
     deleted = Signal(object)  # AccountRecord, after successful deletion
     refresh_gmail = Signal(object)  # unique valid emails, queried via batch core
+    gmail_differences = Signal(str, object)  # batch root, {email: diff} fresh results
     _scanned = Signal(object)
     _delete_done = Signal(object, str)
 
@@ -40,6 +41,7 @@ class AccountsPage(QWidget):
         self._gmail_busy = False
         self.gmail_results: dict[str, tuple[int | None, str, float]] = {}
         self._gmail_pending: set[str] = set()
+        self._gmail_fresh: set[str] = set()
         self._gmail_total = self._gmail_done = self._gmail_failed = 0
         layout = ui.page_layout(self)
         self.refresh_button = ui.button("刷新", "primary", "refresh")
@@ -183,6 +185,8 @@ class AccountsPage(QWidget):
     def set_gmail_profile(self, email: str, messages, error: str) -> None:
         email = email.strip().lower()
         self.gmail_results[email] = (messages, error or "", time.time())
+        if self._gmail_busy and not error and messages is not None:
+            self._gmail_fresh.add(email)
         if email in self._gmail_pending:
             self._gmail_pending.discard(email)
             self._gmail_done += 1
@@ -196,6 +200,16 @@ class AccountsPage(QWidget):
     def finish_gmail_refresh(self, message: str = "") -> None:
         self._gmail_busy = False
         self._gmail_pending.clear()
+        fresh, self._gmail_fresh = self._gmail_fresh, set()
+        differences = {}
+        for record in self.records:
+            email = record.email.lower()
+            if email in fresh and record.source == "批量导出":
+                diff = gmail_difference(self.gmail_results.get(email, (None,))[0], record.count)
+                if diff is not None:
+                    differences[email] = diff
+        if differences and self.path.text().strip():
+            self.gmail_differences.emit(self.path.text().strip(), differences)
         self.refresh_button.setEnabled(not self._busy)
         self._render()
         if message:

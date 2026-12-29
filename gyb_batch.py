@@ -26,7 +26,7 @@ AVERAGE_BYTES = 200 * 1024
 RESERVE_BYTES = 256 * 1024 ** 2
 STATUS_LABELS = {
     "queued": "排队中", "running": "导出中", "retrying": "等待重试",
-    "completed": "已完成", "failed": "失败",
+    "completed": "已完成", "failed": "失败", "pending": "待增量",
 }
 SYNC_LABELS = {"full": "全量", "incremental": "增量"}
 PAUSED = {"paused", "cancelled", "daily_limit", "auth_required"}
@@ -213,6 +213,7 @@ class Job:
     target_percent: int = 0
     adaptive: bool = False
     backup_count: int | None = None
+    pending_diff: int = 0
     limit: int | None = None
     remaining_units: int | None = None
 
@@ -252,7 +253,7 @@ class Job:
                 or (job.backup_count is not None and
                     (type(job.backup_count) is not int or job.backup_count < 0))
                 or any(type(n) is not int or n < 0 for n in (
-                    job.exported, job.size, job.retries, job.added, job.failed))
+                    job.exported, job.size, job.retries, job.added, job.failed, job.pending_diff))
                 or job.retries > len(RETRY_DELAYS)
                 or not all(map(_valid_time, (job.started_at, job.ended_at, job.attempt_at,
                                              job.elapsed, job.retry_at)))):
@@ -315,7 +316,7 @@ class Batch:
             jobs = data["jobs"]
             status = data["status"]
             if (data["version"] != 1 or not isinstance(jobs, dict)
-                    or status not in PAUSED | {"running", "completed", "failed"}
+                    or status not in PAUSED | {"running", "completed", "failed", "pending"}
                     or type(data["precheck"]) is not bool or type(data["parallel"]) is not int
                     or not _valid_time(data["saved_at"])):
                 raise ValueError
@@ -329,13 +330,14 @@ class Batch:
                     # Do not count downtime as export time after a crash.
                     job.end_attempt(data["saved_at"])
                     job.status = "queued"
-                if job.status == "completed" and not job.has_backup(batch.root):
+                if job.status in ("completed", "pending") and not job.has_backup(batch.root):
                     job.status, job.complete = "queued", False
                     job.reason = RECHECK_REASON
                     job.backup_count = None
                     job.exported = job.size = 0
                     job.sync_mode, job.added, job.failed = "", 0, 0
                     job.retries = 0
+                    job.pending_diff = 0
                 elif job.backup_count is not None:
                     # A paused preview may now point at a missing or different index.
                     job.backup_count = backup_count(batch.root, email)
@@ -370,10 +372,48 @@ class Batch:
             batch.save()
             return batch
 
+    @classmethod
+    def mark_pending_incremental(cls, root: Path, differences: dict) -> Batch | None:
+        """Flip completed jobs with a positive Gmail difference to 待增量.
+
+        Reconciliation evidence (exported/total/complete) is preserved; only
+        the job status changes so the next resume runs an incremental pass
+        for those mailboxes. A non-positive difference restores 已完成.
+        """
+        root = root.resolve()
+        with batch_lock(root):
+            if recovery_issue(root):
+                return None
+            batch = cls.load(root)
+            if batch is None:
+                return None
+            changed = False
+            for email, diff in differences.items():
+                job = batch.jobs.get(str(email).strip().lower())
+                if job is None or type(diff) is not int:
+                    continue
+                if diff > 0 and job.status in ("completed", "pending"):
+                    reason = f"Gmail 比本地多 {diff:,} 封，待增量导出。"
+                    if (job.status, job.pending_diff, job.reason, job.selected) != \
+                            ("pending", diff, reason, True):
+                        job.status, job.pending_diff, job.reason = "pending", diff, reason
+                        job.selected = True
+                        changed = True
+                elif diff <= 0 and job.status == "pending":
+                    job.status, job.pending_diff, job.reason = "completed", 0, ""
+                    changed = True
+            if changed:
+                if batch.status not in PAUSED:
+                    batch.status = batch._idle_status()
+                batch.save()
+            return batch
+
     def _idle_status(self) -> str:
         states = {job.status for job in self.jobs.values()}
         if states == {"completed"}:
             return "completed"
+        if "pending" in states and states <= {"completed", "failed", "pending"}:
+            return "pending"
         return "failed" if states <= {"completed", "failed"} else "paused"
 
     @property
@@ -403,6 +443,11 @@ class Batch:
                 job.started_at = job.ended_at = job.attempt_at = job.elapsed = 0
             self.status = "running"
             return
+        if not failed_only and any(j.status == "pending" for j in self.jobs.values()):
+            for job in self.jobs.values():
+                job.selected = job.status in ("pending", "queued", "retrying")
+            self.status = "running"
+            return
         if failed_only or self.finished:
             # Restore the full queue when a retry-only pass has ended. If
             # only terminal failures remain, start a fresh retry budget.
@@ -419,7 +464,7 @@ class Batch:
         capacity = self.parallel - sum(j.status == "running" for j in self.jobs.values())
         if capacity <= 0:
             return []
-        ready = [j for j in self.jobs.values() if j.selected and j.status in ("queued", "retrying")
+        ready = [j for j in self.jobs.values() if j.selected and j.status in ("queued", "retrying", "pending")
                  and j.retry_at <= now]
         ready.sort(key=lambda j: j.total if j.total is not None else -1, reverse=True)
         jobs = ready[:capacity]
@@ -432,6 +477,8 @@ class Batch:
             job.target_percent, job.adaptive = 0, False
             job.limit = job.remaining_units = None
             job.failure_detail = ""
+            job.pending_diff = 0
+            job.reason = ""
         return jobs
 
     def pause(self, status: str, now: float | None = None) -> None:
@@ -483,7 +530,7 @@ class Batch:
             if not reusable and job.backup_count:
                 reusable = job.backup_count
                 unverified += 1
-            remaining += max(0, job.total - reusable)
+            remaining += max(0, job.total - reusable, job.pending_diff)
         estimate = remaining * AVERAGE_BYTES
         available = free - RESERVE_BYTES
         info = (f"可用 {free / 1024**3:.2f} GiB，预留 256 MiB。"

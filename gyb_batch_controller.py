@@ -21,6 +21,7 @@ class BatchController(QObject):
     inspected = Signal(int, object, str, bool)
     previewed = Signal(int, str, object)
     removed = Signal(int, object, str)
+    marked = Signal(str, object)
 
     def __init__(self, window):
         super().__init__(window)
@@ -40,6 +41,8 @@ class BatchController(QObject):
         self.directory.fetch.connect(self.fetch)
         self.accounts.refresh_gmail.connect(
             lambda emails: self.submit("accounts", emails=list(emails)))
+        self.accounts.gmail_differences.connect(self.mark_pending)
+        self.marked.connect(self._on_marked)
         self.directory.cancel.connect(lambda: self.stop("cancelled"))
         self.directory.selected.connect(self.add_emails)
         self.page.start.connect(self.start)
@@ -54,6 +57,33 @@ class BatchController(QObject):
         self.page.remove.connect(self.remove)
         self.removed.connect(self._on_removed)
         self.inspected.connect(self._on_inspected)
+
+    def mark_pending(self, folder, differences):
+        """Persist 待增量 flips from a Gmail-count refresh, off the UI thread."""
+        root = Path(folder).expanduser()
+
+        def update():
+            try:
+                batch = Batch.mark_pending_incremental(root, differences)
+                data = batch.to_dict() if batch else None
+            except (OSError, ValueError, RuntimeError, SystemExit):
+                data = None
+            self.marked.emit(str(root), data)
+
+        threading.Thread(target=update, daemon=True).start()
+
+    def _on_marked(self, folder, data):
+        if not data or self.active:
+            return
+        if Path(self.page.folder()).expanduser() != Path(folder):
+            return
+        pending = [j for j in data["jobs"].values() if j["status"] == "pending"]
+        self.page.set_batch(data)
+        if pending:
+            self.page.set_status(
+                f"{len(pending)} 个邮箱 Gmail 封数多于本地，已标记为待增量。"
+                "点击「继续增量导出」只补新增邮件。")
+            self.window._log(f"已标记 {len(pending)} 个邮箱为待增量。")
 
     def add_emails(self, emails):
         self.page.add_emails(emails)
